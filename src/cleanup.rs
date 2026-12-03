@@ -320,13 +320,10 @@ fn scratch_dir(common: &Path) -> Option<PathBuf> {
     for _ in 0..8 {
         let n = COUNT.fetch_add(1, Ordering::Relaxed);
         let dir = common.join(format!("git-cow-merge-{}-{nanos}-{n}", std::process::id()));
-        let builder = std::fs::DirBuilder::new();
+        #[cfg_attr(not(unix), expect(unused_mut, reason = "only Unix sets a mode"))]
+        let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
-        let builder = {
-            let mut builder = builder;
-            builder.mode(0o700);
-            builder
-        };
+        builder.mode(0o700);
         match builder.create(&dir) {
             Ok(()) => return Some(dir),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}

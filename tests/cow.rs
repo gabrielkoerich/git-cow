@@ -35,7 +35,7 @@ fn setup() -> (tempfile::TempDir, tempfile::TempDir, tempfile::TempDir) {
     );
     sh(project.path(), &["config", "user.email", "t@t.com"]);
     sh(project.path(), &["config", "user.name", "T"]);
-    // Keep signing and Windows line-ending conversion out of test fixtures.
+    // Keep signing and Windows line-ending conversion out of test fixtures
     sh(project.path(), &["config", "commit.gpgsign", "false"]);
     sh(project.path(), &["config", "core.autocrlf", "false"]);
     std::fs::write(project.path().join("a.txt"), "a\n").unwrap();
@@ -55,7 +55,7 @@ fn setup() -> (tempfile::TempDir, tempfile::TempDir, tempfile::TempDir) {
 
 fn supported(scratch: &Path) -> bool {
     let ok = git_cow::can_clone(scratch, scratch);
-    // CI pins the expected capability so a broken probe cannot make the tests silently skip.
+    // CI pins the expected capability so a broken probe cannot make the tests silently skip
     if let Ok(expect) = std::env::var("GIT_COW_EXPECT_CLONE") {
         assert_eq!(
             ok,
@@ -128,7 +128,7 @@ fn branch_differing_from_template_gets_its_own_files() {
             Some("origin/main"),
         )
         .unwrap();
-        // The target branch both replaces one read-only file and removes another.
+        // The target branch both replaces one read-only file and removes another
         for name in ["a.txt", "d.txt"] {
             let path = tpl.join(name);
             let mut permissions = path.metadata().unwrap().permissions();
@@ -720,7 +720,7 @@ fn add_failing_after_git_registered_the_worktree_leaves_nothing() {
     for existing in [false, true] {
         if existing {
             std::fs::create_dir(&wt).unwrap();
-            // The first attempt created the template. Exercise rollback with read-only clones too.
+            // The first attempt created the template. Exercise rollback with read-only clones too
             #[cfg(windows)]
             {
                 let file = tpl.join("a.txt");

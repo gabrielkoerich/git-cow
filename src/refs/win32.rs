@@ -1,4 +1,4 @@
-//! The Win32 ABI used by the `ReFS` backend (see `winioctl.h` and `winbase.h`).
+//! The Win32 ABI used by the `ReFS` backend (see `winioctl.h` and `winbase.h`)
 
 use std::ffi::c_void;
 use std::fs::File;
@@ -21,7 +21,7 @@ pub(super) const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xa000_0003;
 pub(super) const IO_REPARSE_TAG_SYMLINK: u32 = 0xa000_000c;
 
 // These FSCTLs use METHOD_BUFFERED. The integrity and duplicate-extents codes have access
-// requirements encoded in the control code, so do not substitute FILE_ANY_ACCESS for them.
+// requirements encoded in the control code, so do not substitute FILE_ANY_ACCESS for them
 const FSCTL_GET_INTEGRITY_INFORMATION: u32 = 0x0009_027c;
 const FSCTL_SET_INTEGRITY_INFORMATION: u32 = 0x0009_c280;
 const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00a8;
@@ -109,8 +109,8 @@ fn win32_size(size: usize) -> u32 {
     u32::try_from(size).expect("Win32 structures and reparse records fit in a DWORD")
 }
 
-// SAFETY: the non-null buffers must be valid for the indicated byte counts and match `code`.
-// Both they and any embedded handles must remain live through the synchronous call.
+// SAFETY: the non-null buffers must be valid for the indicated byte counts and match `code`,
+// and they and any embedded handles must remain live through the synchronous call
 unsafe fn control(
     file: &File,
     code: u32,
@@ -118,7 +118,7 @@ unsafe fn control(
     (output, output_size): (*mut c_void, u32),
 ) -> io::Result<usize> {
     let mut bytes = 0;
-    // SAFETY: the caller supplies valid buffers, and bytes is writable for the synchronous call.
+    // SAFETY: the caller supplies valid buffers, and bytes is writable for the synchronous call
     if unsafe {
         DeviceIoControl(
             file.as_raw_handle(),
@@ -143,7 +143,7 @@ fn input<T>(value: &T) -> (*const c_void, u32) {
 
 pub(super) fn integrity(file: &File) -> io::Result<IntegrityInformation> {
     let mut info = IntegrityInformation::default();
-    // SAFETY: GET takes no input and writes the fixed-size integer-only integrity structure.
+    // SAFETY: GET takes no input and writes the fixed-size integer-only integrity structure
     let bytes = unsafe {
         control(
             file,
@@ -170,7 +170,7 @@ pub(super) fn set_integrity(file: &File, algorithm: u16, flags: u32) -> io::Resu
         reserved: 0,
         flags: flags & FSCTL_INTEGRITY_FLAG_CHECKSUM_ENFORCEMENT_OFF,
     };
-    // SAFETY: SET reads the integrity settings structure and does not return output.
+    // SAFETY: SET reads the integrity settings structure and does not return output
     unsafe {
         control(
             file,
@@ -183,7 +183,7 @@ pub(super) fn set_integrity(file: &File, algorithm: u16, flags: u32) -> io::Resu
 }
 
 pub(super) fn set_sparse(file: &File) -> io::Result<()> {
-    // SAFETY: SET_SPARSE with no input marks the file as sparse; it produces no output.
+    // SAFETY: SET_SPARSE with no input marks the file as sparse and produces no output
     unsafe { control(file, FSCTL_SET_SPARSE, (null(), 0), (null_mut(), 0))? };
     Ok(())
 }
@@ -197,7 +197,7 @@ pub(super) fn duplicate_extents(src: &File, dst: &File, offset: i64, len: i64) -
         target_offset: offset,
         byte_count: len,
     };
-    // SAFETY: both handles and the input structure stay live through the call; no output.
+    // SAFETY: both handles and the input structure stay live through the call, with no output
     unsafe {
         control(
             dst,
@@ -211,7 +211,7 @@ pub(super) fn duplicate_extents(src: &File, dst: &File, offset: i64, len: i64) -
 
 pub(super) fn reparse_data(file: &File) -> io::Result<Vec<u8>> {
     let mut data = vec![0; MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
-    // SAFETY: GET_REPARSE_POINT takes no input and gets the documented maximum output buffer.
+    // SAFETY: GET_REPARSE_POINT takes no input and gets the documented maximum output buffer
     let bytes = unsafe {
         control(
             file,
@@ -231,7 +231,7 @@ pub(super) fn reparse_data(file: &File) -> io::Result<Vec<u8>> {
 }
 
 // Junctions and mounted volumes share IO_REPARSE_TAG_MOUNT_POINT. The substitute name of
-// a mounted volume is the volume GUID path itself, not a path to a directory on the volume.
+// a mounted volume is the volume GUID path itself, not a path to a directory on the volume
 pub(super) fn is_volume_mount(data: &[u8]) -> io::Result<bool> {
     const PREFIX: &str = r"\??\Volume{";
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid mount point record");
@@ -241,7 +241,7 @@ pub(super) fn is_volume_mount(data: &[u8]) -> io::Result<bool> {
         .ok_or_else(invalid)?;
     let offset = usize::from(u16::from_le_bytes([lo_offset, hi_offset]));
     let len = usize::from(u16::from_le_bytes([lo_len, hi_len]));
-    // The offsets are relative to the path buffer just after the 16-byte fixed header.
+    // The offsets are relative to the path buffer just after the 16-byte fixed header
     let start = 16 + offset;
     let name = data.get(start..start + len).ok_or_else(invalid)?;
     if offset % 2 != 0 || len % 2 != 0 {
@@ -261,7 +261,7 @@ pub(super) fn is_volume_mount(data: &[u8]) -> io::Result<bool> {
 }
 
 pub(super) fn set_reparse_data(file: &File, data: &[u8]) -> io::Result<()> {
-    // SAFETY: the byte buffer stays live, and this buffered IOCTL validates the supplied record.
+    // SAFETY: the byte buffer stays live, and this buffered IOCTL validates the supplied record
     unsafe {
         control(
             file,
@@ -275,7 +275,7 @@ pub(super) fn set_reparse_data(file: &File, data: &[u8]) -> io::Result<()> {
 
 pub(super) fn set_attributes(file: &File, attributes: u32) -> io::Result<()> {
     let basic = FileBasicInfo {
-        // Zero leaves timestamps unchanged. NORMAL resets settable attributes when none is set.
+        // Zero leaves timestamps unchanged. NORMAL resets settable attributes when none is set
         creation_time: 0,
         last_access_time: 0,
         last_write_time: 0,
@@ -288,7 +288,7 @@ pub(super) fn set_attributes(file: &File, attributes: u32) -> io::Result<()> {
         padding: 0,
     };
     let (info, size) = input(&basic);
-    // SAFETY: info points to a FILE_BASIC_INFO of the supplied size for this synchronous call.
+    // SAFETY: info points to a FILE_BASIC_INFO of the supplied size for this synchronous call
     if unsafe {
         SetFileInformationByHandle(file.as_raw_handle(), FILE_BASIC_INFO_CLASS, info, size)
     } == 0

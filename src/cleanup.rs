@@ -309,8 +309,9 @@ fn squash_probe(repo: &Path, base: &str, rev: &str) -> Option<Probe> {
     })
 }
 
-// A new empty folder in the repository's git dir. On Unix use owner-only permissions; on
-// Windows inherit the repository's ACL. Never reuse an existing folder with untrusted objects.
+// A new empty folder in the repository's git dir, which on Unix only its owner can write and on
+// Windows keeps the ACL it inherits. A folder that already exists is never reused, since git would
+// read objects planted in it before the real ones
 fn scratch_dir(common: &Path) -> Option<PathBuf> {
     static COUNT: AtomicUsize = AtomicUsize::new(0);
     let nanos = SystemTime::now()

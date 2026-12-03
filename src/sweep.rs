@@ -151,7 +151,7 @@ pub(crate) fn cleanup(args: &[String]) -> io::Result<()> {
 }
 
 // Repositories at or below `dir`, not looking inside one or inside hidden and build folders.
-// Fail if the requested root cannot be opened; inaccessible descendants are skipped.
+// Fails when `dir` cannot be read, and skips a folder below it that cannot
 fn repositories(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     let mut stack = vec![(dir.to_path_buf(), 0)];
@@ -190,7 +190,7 @@ pub(crate) fn tree(args: &[String]) -> io::Result<()> {
         [d] if !d.starts_with('-') => PathBuf::from(d),
         _ => return Err(other("give one folder".into())),
     };
-    // Git for Windows does not accept the verbatim paths returned by canonicalize.
+    // Git for Windows does not accept the verbatim paths returned by canonicalize
     #[cfg(windows)]
     let dir = std::path::absolute(dir)?;
     #[cfg(not(windows))]

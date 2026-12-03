@@ -1,4 +1,4 @@
-//! Windows block cloning via `FSCTL_DUPLICATE_EXTENTS_TO_FILE`.
+//! Windows block cloning via `FSCTL_DUPLICATE_EXTENTS_TO_FILE`
 
 mod win32;
 
@@ -31,7 +31,7 @@ pub(super) fn clone_into(src: &Path, dst_dir: &Path) -> io::Result<()> {
 }
 
 fn cluster_size(info: &IntegrityInformation) -> io::Result<u64> {
-    // Alignment is in filesystem clusters, not integrity checksum chunks.
+    // Alignment is in filesystem clusters, not integrity checksum chunks
     let size = u64::from(info.cluster_size);
     if !size.is_power_of_two() || size >= CLONE_LIMIT {
         return Err(io::Error::new(
@@ -65,7 +65,7 @@ fn reparse_options() -> OpenOptions {
 }
 
 fn read_reparse_data(path: &Path) -> io::Result<Vec<u8>> {
-    // GET_REPARSE_POINT only needs a handle, not permission to list the directory.
+    // GET_REPARSE_POINT only needs a handle, not permission to list the directory
     win32::reparse_data(&reparse_options().access_mode(0).open(path)?)
 }
 
@@ -77,7 +77,7 @@ fn clone_reparse_point(src: &Path, dst: &Path, meta: &fs::Metadata) -> io::Resul
     let data = read_reparse_data(src)?;
     match reparse_tag(&data) {
         IO_REPARSE_TAG_MOUNT_POINT if !win32::is_volume_mount(&data)? => {
-            // A junction is not a directory symlink. Reuse its record without resolving its target.
+            // A junction is not a directory symlink. Reuse its record without resolving its target
             fs::create_dir(dst)?;
             let result = reparse_options()
                 .write(true)
@@ -129,8 +129,8 @@ fn clone_file_data(
     info: &IntegrityInformation,
     cluster: u64,
 ) -> io::Result<()> {
-    // The destination may have inherited a different integrity setting from its parent.
-    // Set it while the destination is still empty, including for zero-length files.
+    // The destination may have inherited a different integrity setting from its parent,
+    // so set it while the destination is still empty, including for zero-length files
     win32::set_integrity(dst, info.algorithm, info.flags)?;
     let attributes = meta.file_attributes();
     if attributes & FILE_ATTRIBUTE_SPARSE_FILE != 0 {
@@ -139,7 +139,7 @@ fn clone_file_data(
     let len = meta.len();
     if len != 0 {
         // Include the cluster containing EOF. The destination must span the whole range before
-        // cloning; truncating back to the original size can make the last cluster private.
+        // cloning, and truncating back to the original size can make the last cluster private
         let aligned = len.next_multiple_of(cluster);
         dst.set_len(aligned)?;
         duplicate_extents(src, dst, aligned, cluster)?;
@@ -152,7 +152,7 @@ fn clone_file_data(
 }
 
 fn duplicate_extents(src: &File, dst: &File, len: u64, cluster: u64) -> io::Result<()> {
-    // Each request must be cluster-aligned and strictly smaller than 4 GiB.
+    // Each request must be cluster-aligned and strictly smaller than 4 GiB
     let max_chunk = (CLONE_LIMIT - 1) / cluster * cluster;
     let offset = |n| i64::try_from(n).map_err(io::Error::other);
     let mut start = 0;
@@ -345,7 +345,7 @@ mod tests {
         let dst = temp.path().join("dst");
         fs::create_dir(&target)?;
         fs::create_dir(&dst)?;
-        // mklink is independent of our implementation and needs no symlink privilege for /J.
+        // mklink is independent of our implementation and needs no symlink privilege for /J
         let result = Command::new("cmd.exe")
             .args(["/D", "/C", "mklink", "/J", "junction", "target"])
             .current_dir(temp.path())
@@ -357,7 +357,7 @@ mod tests {
         );
         let record = read_reparse_data(&src)?;
         assert_eq!(reparse_tag(&record), IO_REPARSE_TAG_MOUNT_POINT);
-        // A dangling target proves the clone never traversed it.
+        // A dangling target proves the clone never traversed it
         fs::remove_dir(&target)?;
         clone_into(&src, &dst)?;
         let cloned = dst.join("junction");

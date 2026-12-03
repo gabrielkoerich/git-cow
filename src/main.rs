@@ -295,7 +295,7 @@ fn remove(args: &[String]) -> std::io::Result<()> {
     };
     let real = std::fs::canonicalize(path)?;
     let all = worktrees(&repo)?;
-    // Resolve aliases for comparison, but pass Git its own path (not a Windows verbatim path).
+    // Resolve aliases for comparison, but pass Git its own path (not a Windows verbatim path)
     let Some((wt, branch)) = all
         .iter()
         .find(|(p, _)| std::fs::canonicalize(p).is_ok_and(|p| p == real))

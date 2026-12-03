@@ -24,6 +24,52 @@ fn clean(dir: &Path) -> bool {
     out.stdout.is_empty()
 }
 
+// A link at `link` to the folder `target`: a symlink on Unix, a junction on Windows, which needs no
+// privilege
+fn dir_link(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        let out = Command::new("cmd.exe")
+            .args(["/D", "/C", "mklink", "/J"])
+            .args([link, target].map(|p| std::path::absolute(p).unwrap()))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "mklink: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+// Take away the right to create files in `dir`. A Windows deny entry binds administrators too,
+// unlike the read-only attribute
+fn deny_writes(dir: &Path) {
+    #[cfg(unix)]
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    #[cfg(windows)]
+    icacls(dir, &["/deny", "*S-1-1-0:(WD,AD)"]);
+}
+
+fn allow_writes(dir: &Path) {
+    #[cfg(unix)]
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    #[cfg(windows)]
+    icacls(dir, &["/remove:d", "*S-1-1-0"]);
+}
+
+#[cfg(windows)]
+fn icacls(dir: &Path, change: &[&str]) {
+    let out = Command::new("icacls")
+        .arg(dir)
+        .args(change)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "icacls {change:?}");
+}
+
 // A remote, a clone of it with two committed files, and a scratch dir for templates and worktrees
 fn setup() -> (tempfile::TempDir, tempfile::TempDir, tempfile::TempDir) {
     let remote = tempfile::tempdir().unwrap();
@@ -1556,18 +1602,20 @@ fn two_repositories_share_one_template_path() {
 }
 
 // A probe that cannot write is a clone error, not a volume without cloning, and falls back
-#[cfg(unix)]
 #[test]
 fn unwritable_template_parent_falls_back_with_the_reason() {
-    let uid = Command::new("id").arg("-u").output().unwrap();
-    // root writes through mode 555
-    if String::from_utf8_lossy(&uid.stdout).trim() == "0" {
-        return;
+    #[cfg(unix)]
+    {
+        let uid = Command::new("id").arg("-u").output().unwrap();
+        // root writes through mode 555
+        if String::from_utf8_lossy(&uid.stdout).trim() == "0" {
+            return;
+        }
     }
     let (_r, project, scratch) = setup();
     let parent = scratch.path().join("ro");
     std::fs::create_dir(&parent).unwrap();
-    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555)).unwrap();
+    deny_writes(&parent);
     let wt = scratch.path().join("wt");
     let res = git_cow::add_or_plain(
         project.path(),
@@ -1578,7 +1626,7 @@ fn unwritable_template_parent_falls_back_with_the_reason() {
         None,
         &git_cow::Options::default(),
     );
-    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    allow_writes(&parent);
     match res {
         Ok(git_cow::Added::Plain(why)) => assert!(!git_cow::is_unsupported(&why), "{why}"),
         other => panic!("expected a plain add, got {other:?}"),
@@ -2048,8 +2096,8 @@ fn force_never_deletes_a_checkout_missing_head() {
     assert!(other.join(".git/objects").is_dir() && other.join("a.txt").exists());
 }
 
-// The warm-up writes only inside the template, never through a tracked symlink out of it
-#[cfg(unix)]
+// The warm-up writes only inside the template, never through a link out of it: a tracked symlink,
+// or on Windows a junction, since git cannot track one
 #[test]
 fn warm_never_writes_through_a_symlink_out_of_the_template() {
     let (_r, project, scratch) = setup();
@@ -2057,29 +2105,58 @@ fn warm_never_writes_through_a_symlink_out_of_the_template() {
         return;
     }
     let p = project.path();
+    let tpl = scratch.path().join(".git-cow/p");
     let victim = scratch.path().join("victim");
     std::fs::create_dir_all(victim.join("sub")).unwrap();
     std::fs::write(victim.join("sub/keep"), "keep\n").unwrap();
-    std::os::unix::fs::symlink(&victim, p.join("out")).unwrap();
-    std::fs::write(p.join(".gitignore"), "sub/\n").unwrap();
-    sh(p, &["add", "-A"]);
-    sh(p, &["commit", "-q", "-m", "out link"]);
-    sh(p, &["push", "-q", "origin", "HEAD:main"]);
-    sh(p, &["fetch", "-q", "origin"]);
-    sh(p, &["checkout", "-q", "-b", "real"]);
-    std::fs::remove_file(p.join("out")).unwrap();
-    std::fs::create_dir_all(p.join("out/sub")).unwrap();
-    std::fs::write(p.join("out/sub/build"), "b\n").unwrap();
-    std::fs::write(p.join("out/x.txt"), "x\n").unwrap();
-    sh(p, &["add", "-A"]);
-    sh(p, &["commit", "-q", "-m", "real out"]);
+    #[cfg(unix)]
+    {
+        dir_link(&victim, &p.join("out"));
+        std::fs::write(p.join(".gitignore"), "sub/\n").unwrap();
+        sh(p, &["add", "-A"]);
+        sh(p, &["commit", "-q", "-m", "out link"]);
+        sh(p, &["push", "-q", "origin", "HEAD:main"]);
+        sh(p, &["fetch", "-q", "origin"]);
+        sh(p, &["checkout", "-q", "-b", "real"]);
+        std::fs::remove_file(p.join("out")).unwrap();
+        std::fs::create_dir_all(p.join("out/sub")).unwrap();
+        std::fs::write(p.join("out/sub/build"), "b\n").unwrap();
+        std::fs::write(p.join("out/x.txt"), "x\n").unwrap();
+        sh(p, &["add", "-A"]);
+        sh(p, &["commit", "-q", "-m", "real out"]);
+    }
+    #[cfg(windows)]
+    {
+        std::fs::write(p.join(".gitignore"), "sub/\n").unwrap();
+        sh(p, &["add", "-A"]);
+        sh(p, &["commit", "-q", "-m", "ignore sub"]);
+        sh(p, &["push", "-q", "origin", "HEAD:main"]);
+        sh(p, &["fetch", "-q", "origin"]);
+        git_cow::add(
+            p,
+            &tpl,
+            "origin/main",
+            &scratch.path().join("first"),
+            Some("first"),
+            None,
+        )
+        .unwrap();
+        dir_link(&victim, &tpl.join("out"));
+        // A tracked file keeps `out` itself from being an ignored folder the warm-up replaces
+        sh(p, &["checkout", "-q", "-b", "real"]);
+        std::fs::create_dir_all(p.join("out/sub")).unwrap();
+        std::fs::write(p.join("out/sub/build"), "b\n").unwrap();
+        std::fs::write(p.join("out/x.txt"), "x\n").unwrap();
+        sh(p, &["add", "-A"]);
+        sh(p, &["commit", "-q", "-m", "real out"]);
+    }
     let opts = git_cow::Options {
         warm_interval: std::time::Duration::ZERO,
         ..Default::default()
     };
     let _ = git_cow::add_with(
         p,
-        &scratch.path().join(".git-cow/p"),
+        &tpl,
         "origin/main",
         &scratch.path().join("w"),
         Some("w"),
@@ -2718,8 +2795,8 @@ fn cleanup_handles_two_worktrees_on_one_branch() {
     assert!(!has_branch(p, "feat-merged"));
 }
 
-// A cow.base reached through a symlink is still the extra checkout, never a worktree to remove
-#[cfg(unix)]
+// A cow.base reached through a symlink, or a junction on Windows, is still the extra checkout,
+// never a worktree to remove
 #[test]
 fn cleanup_knows_the_extra_checkout_behind_a_symlink() {
     let w = sweep_setup();
@@ -2729,7 +2806,7 @@ fn cleanup_knows_the_extra_checkout_behind_a_symlink() {
     let p = w.project.path();
     let real = w.scratch.path().join("real");
     std::fs::create_dir(&real).unwrap();
-    std::os::unix::fs::symlink(&real, w.scratch.path().join("link")).unwrap();
+    dir_link(&real, &w.scratch.path().join("link"));
     let base = w.scratch.path().join("link/tpl");
     sh(p, &["config", "cow.base", base.to_str().unwrap()]);
     ok(&cow(

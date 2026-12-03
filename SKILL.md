@@ -15,7 +15,7 @@ Call the `git cow` command only. Run it from a checkout of the repository. Never
 
 ## Install
 
-Do this before any other command. If `git cow` already runs, skip the install. On Windows, see the PowerShell instructions below for using a ReFS-enabled build.
+Do this before any other command. If `git cow` already runs, skip the install.
 
 ```bash
 git cow --help
@@ -68,8 +68,6 @@ esac
 Claude Code keeps its own worktrees in the main checkout at `.claude/worktrees/<name>`, on branch `worktree-<name>`. That path is `"$(dirname "$common")/.claude/worktrees/<name>"`. The WorktreeCreate hook runs `git cow add` there. Do not create that directory yourself. When `git cow list` shows one, or your current directory is already inside one, keep that path for every later `git cow` command.
 
 ## Windows and ReFS (PowerShell)
-
-Use a `git-cow.exe` with ReFS support. `Get-Command git-cow` shows which binary is on `PATH`. To use a local build, run `cargo build --release --locked` from the git-cow checkout, then prepend its `target\release` directory to `$env:Path` for this session.
 
 The default `cow.root` is under the user profile, often on NTFS. Check the filesystem before choosing a root: for example, `(Get-Volume -DriveLetter R).FileSystem` for drive `R:`. Use a ReFS volume that supports block cloning, such as a ReFS Dev Drive. The template and its worktrees must be on the same volume. Put the main checkout there too if you want to share its build cache. If `cow.base` is set, check it points to the same volume as the worktrees; otherwise the template goes beside the worktree automatically.
 

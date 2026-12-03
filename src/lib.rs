@@ -16,7 +16,7 @@ pub mod cleanup;
 #[cfg(windows)]
 mod refs;
 #[cfg(windows)]
-use refs::clone_into;
+use refs::{clone_into, clone_moved};
 
 /// A path from git config `key` in `repo`, with `~/` and `{repo}` expanded
 pub fn config_path(repo: &Path, key: &str) -> Option<PathBuf> {
@@ -175,6 +175,15 @@ fn clone_into(src: &Path, dst_dir: &Path) -> io::Result<()> {
         )));
     }
     Ok(())
+}
+
+/**
+ * [`clone_into`] for a tree that then moves so `to` takes the place of `from`. Windows points a
+ * junction inside `from` at its place under `to`, other systems copy links as they are
+ **/
+#[cfg(not(windows))]
+fn clone_moved(src: &Path, dst_dir: &Path, _from: &Path, _to: &Path) -> io::Result<()> {
+    clone_into(src, dst_dir)
 }
 
 /// Variables that point git at another repository or index than `-C` names, set by hooks or
@@ -618,7 +627,7 @@ fn warm_template(src: &Path, template: &Path, share: &[String]) -> io::Result<()
         fs::create_dir_all(&staging)?;
         // One directory that cannot be cloned only costs that directory's sharing
         let _ = (|| {
-            clone_into(&src.join(&dir), &staging)?;
+            clone_moved(&src.join(&dir), &staging, src, template)?;
             let dst = template.join(&dir);
             // a tracked symlink on the way would lead the swap out of the template
             if !within(&root, &dst) {

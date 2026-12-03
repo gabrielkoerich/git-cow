@@ -260,6 +260,43 @@ pub(super) fn is_volume_mount(data: &[u8]) -> io::Result<bool> {
             .is_some_and(|guid| guid.len() == 36 && !guid.contains('\\')))
 }
 
+// A mount point record whose target is the folder `dos`, such as `C:\dir`. The substitute name
+// is its NT path `\??\C:\dir`, and the print name is `dos` itself
+pub(super) fn mount_point_record(dos: &[u16]) -> io::Result<Vec<u8>> {
+    // `\??\`
+    const NT_PREFIX: [u16; 4] = [0x5c, 0x3f, 0x3f, 0x5c];
+    const NUL: usize = size_of::<u16>();
+    // The tag, data length and reserved field, then the four name offsets and lengths
+    const HEADER: usize = 8;
+    const OFFSETS: usize = 8;
+    let too_long = || io::Error::new(io::ErrorKind::InvalidInput, "junction target is too long");
+    let print = size_of_val(dos);
+    let substitute = size_of_val(&NT_PREFIX) + print;
+    // Both names end with a NUL the lengths leave out
+    let data = OFFSETS + substitute + NUL + print + NUL;
+    if HEADER + data > MAXIMUM_REPARSE_DATA_BUFFER_SIZE {
+        return Err(too_long());
+    }
+    let short = |n: usize| u16::try_from(n).map_err(|_| too_long());
+    let mut record = Vec::with_capacity(HEADER + data);
+    record.extend(IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
+    record.extend(short(data)?.to_le_bytes());
+    record.extend([0, 0]);
+    for field in [0, substitute, substitute + NUL, print] {
+        record.extend(short(field)?.to_le_bytes());
+    }
+    for c in NT_PREFIX
+        .iter()
+        .chain(dos)
+        .chain(&[0])
+        .chain(dos)
+        .chain(&[0])
+    {
+        record.extend(c.to_le_bytes());
+    }
+    Ok(record)
+}
+
 pub(super) fn set_reparse_data(file: &File, data: &[u8]) -> io::Result<()> {
     // SAFETY: the byte buffer stays live, and this buffered IOCTL validates the supplied record
     unsafe {

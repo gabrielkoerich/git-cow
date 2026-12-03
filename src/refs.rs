@@ -4,8 +4,9 @@ mod win32;
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt, symlink_dir, symlink_file};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use win32::{
     FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
@@ -22,11 +23,99 @@ const BASIC_ATTRIBUTES: u32 = FILE_ATTRIBUTE_READONLY
     | FILE_ATTRIBUTE_ARCHIVE
     | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
 
+// Where a cloned tree lands. A junction holds an absolute path, so a copy of it would lead back
+// into the source, and a tool that writes or deletes through it would change the source. A
+// junction is cloned only when it resolves inside `from`, and then points at its place under `to`.
+// The clone carries over only `carried`, part of `from`, so a junction that resolves elsewhere in
+// `from` must also resolve inside `to` where `to` already is
+struct Links {
+    from: PathBuf,
+    carried: PathBuf,
+    to: PathBuf,
+}
+
+fn outside() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "junction leads out of the cloned folder",
+    )
+}
+
+impl Links {
+    // Where the junction at `src` points in the copy. Resolving every link on the way checks the
+    // folder the junction really reaches, and a dangling junction fails
+    fn retarget(&self, src: &Path) -> io::Result<PathBuf> {
+        let real = fs::canonicalize(src).map_err(|_| outside())?;
+        let inner = real.strip_prefix(&self.from).map_err(|_| outside())?;
+        // Joining an empty path would add a trailing backslash
+        let target = if inner.as_os_str().is_empty() {
+            self.to.clone()
+        } else {
+            self.to.join(inner)
+        };
+        if !real.starts_with(&self.carried) {
+            let there = fs::canonicalize(&target).map_err(|_| outside())?;
+            let to = fs::canonicalize(&self.to).map_err(|_| outside())?;
+            if !there.starts_with(to) {
+                return Err(outside());
+            }
+        }
+        Ok(target)
+    }
+}
+
+/**
+ * Clone `src` to `dst_dir/<its name>`, where `dst_dir` takes the place of `src`'s folder. A
+ * junction that resolves inside that folder points at the same place under `dst_dir`, which the
+ * caller fills with the rest of the folder
+ **/
 pub(super) fn clone_into(src: &Path, dst_dir: &Path) -> io::Result<()> {
+    clone_with(src, dst_dir, || {
+        let parent = src
+            .parent()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "source has no parent"))?;
+        let from = fs::canonicalize(parent)?;
+        Ok(Links {
+            carried: from.clone(),
+            from,
+            to: std::path::absolute(dst_dir)?,
+        })
+    })
+}
+
+/**
+ * Clone `src` to `dst_dir/<its name>`, for a tree that then moves to its place under `to`, which
+ * already takes the place of `from`. A junction that resolves inside `src` points at the same place
+ * in the moved copy. One that resolves elsewhere in `from` points at its place under `to`, which
+ * must exist and stay inside `to`. Any other junction fails the clone
+ **/
+pub(super) fn clone_moved(src: &Path, dst_dir: &Path, from: &Path, to: &Path) -> io::Result<()> {
+    clone_with(src, dst_dir, || {
+        // Where `src` itself is, not where it leads when it is a junction
+        let (Some(parent), Some(name)) = (src.parent(), src.file_name()) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "source has no parent",
+            ));
+        };
+        Ok(Links {
+            from: fs::canonicalize(from)?,
+            carried: fs::canonicalize(parent)?.join(name),
+            to: std::path::absolute(to)?,
+        })
+    })
+}
+
+fn clone_with(
+    src: &Path,
+    dst_dir: &Path,
+    links: impl FnOnce() -> io::Result<Links>,
+) -> io::Result<()> {
     let name = src
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "source has no name"))?;
-    clone_entry(src, &dst_dir.join(name))
+    links()
+        .and_then(|links| clone_entry(src, &dst_dir.join(name), &links))
         .map_err(|e| io::Error::new(e.kind(), format!("block clone {}: {e}", src.display())))
 }
 
@@ -42,16 +131,16 @@ fn cluster_size(info: &IntegrityInformation) -> io::Result<u64> {
     Ok(size)
 }
 
-fn clone_entry(src: &Path, dst: &Path) -> io::Result<()> {
+fn clone_entry(src: &Path, dst: &Path, links: &Links) -> io::Result<()> {
     let meta = fs::symlink_metadata(src)?;
     if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return clone_reparse_point(src, dst, &meta);
+        return clone_reparse_point(src, dst, &meta, links);
     }
     if meta.is_dir() {
         fs::create_dir(dst)?;
         for entry in fs::read_dir(src)? {
             let entry = entry?;
-            clone_entry(&entry.path(), &dst.join(entry.file_name()))?;
+            clone_entry(&entry.path(), &dst.join(entry.file_name()), links)?;
         }
         return Ok(());
     }
@@ -73,16 +162,43 @@ fn reparse_tag(data: &[u8]) -> u32 {
     u32::from_le_bytes(*data.first_chunk().expect("validated reparse header"))
 }
 
-fn clone_reparse_point(src: &Path, dst: &Path, meta: &fs::Metadata) -> io::Result<()> {
+// The junction record for `target`, a folder on a drive letter, as `C:\dir` or `\\?\C:\dir`
+fn junction_record(target: &Path) -> io::Result<Vec<u8>> {
+    // `\\?\`
+    const VERBATIM: [u16; 4] = [0x5c, 0x5c, 0x3f, 0x5c];
+    // A junction names a full path with backslashes only
+    let wide: Vec<u16> = std::path::absolute(target)?
+        .as_os_str()
+        .encode_wide()
+        .collect();
+    let dos = wide.strip_prefix(VERBATIM.as_slice()).unwrap_or(&wide);
+    let drive = |letter: u16| u8::try_from(letter).is_ok_and(|l| l.is_ascii_alphabetic());
+    if !matches!(dos, [letter, 0x3a, 0x5c, ..] if drive(*letter)) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "junction target is not on a drive letter",
+        ));
+    }
+    win32::mount_point_record(dos)
+}
+
+fn clone_reparse_point(
+    src: &Path,
+    dst: &Path,
+    meta: &fs::Metadata,
+    links: &Links,
+) -> io::Result<()> {
     let data = read_reparse_data(src)?;
     match reparse_tag(&data) {
         IO_REPARSE_TAG_MOUNT_POINT if !win32::is_volume_mount(&data)? => {
-            // A junction is not a directory symlink. Reuse its record without resolving its target
+            // A junction is not a directory symlink, and its absolute target would lead the copy
+            // back into the source. A new record points at the target's place in the copy
+            let record = junction_record(&links.retarget(src)?)?;
             fs::create_dir(dst)?;
             let result = reparse_options()
                 .write(true)
                 .open(dst)
-                .and_then(|file| win32::set_reparse_data(&file, &data));
+                .and_then(|file| win32::set_reparse_data(&file, &record));
             if result.is_err() {
                 let _ = fs::remove_dir(dst);
             }
@@ -337,53 +453,141 @@ mod tests {
         temp.close()
     }
 
-    #[test]
-    fn recreates_junction_as_junction_without_following_target() -> io::Result<()> {
-        let temp = tempdir()?;
-        let target = temp.path().join("target");
-        let src = temp.path().join("junction");
-        let dst = temp.path().join("dst");
-        fs::create_dir(&target)?;
-        fs::create_dir(&dst)?;
-        // mklink is independent of our implementation and needs no symlink privilege for /J
+    // mklink is independent of our implementation and needs no symlink privilege for /J
+    fn junction(link: &Path, target: &Path) -> io::Result<()> {
         let result = Command::new("cmd.exe")
-            .args(["/D", "/C", "mklink", "/J", "junction", "target"])
-            .current_dir(temp.path())
+            .args(["/D", "/C", "mklink", "/J"])
+            .args([std::path::absolute(link)?, std::path::absolute(target)?])
             .output()?;
         assert!(
             result.status.success(),
             "mklink failed: {}",
             String::from_utf8_lossy(&result.stderr)
         );
-        let record = read_reparse_data(&src)?;
-        assert_eq!(reparse_tag(&record), IO_REPARSE_TAG_MOUNT_POINT);
-        // A dangling target proves the clone never traversed it
-        fs::remove_dir(&target)?;
-        clone_into(&src, &dst)?;
-        let cloned = dst.join("junction");
-        let cloned_record = read_reparse_data(&cloned)?;
-        assert_eq!(reparse_tag(&cloned_record), IO_REPARSE_TAG_MOUNT_POINT);
-        assert_eq!(cloned_record, record);
+        Ok(())
+    }
 
+    #[test]
+    fn writes_the_junction_record_mklink_writes() -> io::Result<()> {
+        let temp = tempdir()?;
+        let target = temp.path().join("target");
+        let link = temp.path().join("link");
         fs::create_dir(&target)?;
-        fs::write(target.join("keep"), b"outside the cloned tree")?;
-        remove_any(&cloned);
+        junction(&link, &target)?;
+        assert_eq!(read_reparse_data(&link)?, junction_record(&target)?);
         assert_eq!(
-            cloned
-                .symlink_metadata()
-                .expect_err("junction is gone")
-                .kind(),
-            io::ErrorKind::NotFound
+            junction_record(Path::new(r"\\?\C:\dir"))?,
+            junction_record(Path::new(r"C:\dir"))?
         );
-        assert_eq!(fs::read(target.join("keep"))?, b"outside the cloned tree");
+        assert_eq!(
+            junction_record(Path::new("C:/a/b"))?,
+            junction_record(Path::new(r"C:\a\b"))?
+        );
+        let unc = junction_record(Path::new(r"\\server\share\dir"))
+            .expect_err("a junction cannot point at a share");
+        assert_eq!(unc.kind(), io::ErrorKind::Unsupported);
+        temp.close()
+    }
 
+    #[test]
+    fn retargets_junctions_inside_the_clone() -> io::Result<()> {
+        let temp = tempdir()?;
+        let src = temp.path().join("src");
+        let dst = temp.path().join("dst");
+        fs::create_dir_all(src.join("store/pkg"))?;
+        fs::create_dir(src.join("deps"))?;
+        fs::create_dir(&dst)?;
+        // pnpm links each package to its folder in the store with an absolute junction
+        junction(&src.join("deps/pkg"), &src.join("store/pkg"))?;
+        junction(&src.join("deps/root"), &src)?;
         clone_into(&src, &dst)?;
+        let copy = dst.join("src");
+        for (link, target) in [
+            ("deps/pkg", copy.join("store/pkg")),
+            ("deps/root", copy.clone()),
+        ] {
+            let cloned = copy.join(link);
+            assert_eq!(read_reparse_data(&cloned)?, junction_record(&target)?);
+            assert_eq!(fs::canonicalize(&cloned)?, fs::canonicalize(&target)?);
+        }
+
+        // A tree cloned aside points at the place it moves to, not at the staging folder. Inside
+        // what moves, the target need not be there yet, elsewhere it must
+        fs::create_dir(src.join("deps/inner"))?;
+        junction(&src.join("deps/own"), &src.join("deps/inner"))?;
+        let staging = temp.path().join("staging");
+        let moved = temp.path().join("moved");
+        fs::create_dir(&staging)?;
+        fs::create_dir_all(moved.join("store/pkg"))?;
+        clone_moved(&src.join("deps"), &staging, &src, &moved)?;
+        for (link, target) in [
+            ("deps/pkg", moved.join("store/pkg")),
+            ("deps/root", moved.clone()),
+            ("deps/own", moved.join("deps/inner")),
+        ] {
+            assert_eq!(
+                read_reparse_data(&staging.join(link))?,
+                junction_record(&target)?
+            );
+        }
+
         remove_any(&dst);
-        assert!(
-            !dst.exists(),
-            "cleanup must remove the tree with its junction"
-        );
-        assert_eq!(fs::read(target.join("keep"))?, b"outside the cloned tree");
+        remove_any(&staging);
+        assert!(!dst.exists() && !staging.exists());
+        assert!(src.join("store/pkg").is_dir());
+        temp.close()
+    }
+
+    #[test]
+    fn refuses_junctions_out_of_the_clone() -> io::Result<()> {
+        let temp = tempdir()?;
+        let outside = temp.path().join("outside");
+        fs::create_dir(&outside)?;
+        fs::write(outside.join("keep"), b"outside the cloned tree")?;
+        let out = temp.path().join("out");
+        fs::create_dir(&out)?;
+        junction(&out.join("link"), &outside)?;
+        // Inside by name, but the folder it names leads out through another junction
+        let hop = temp.path().join("hop");
+        fs::create_dir(&hop)?;
+        junction(&hop.join("a"), &outside)?;
+        junction(&hop.join("b"), &hop.join("a"))?;
+        // Inside, but gone, so where it would lead cannot be checked
+        let dangling = temp.path().join("dangling");
+        fs::create_dir_all(dangling.join("gone"))?;
+        junction(&dangling.join("link"), &dangling.join("gone"))?;
+        fs::remove_dir(dangling.join("gone"))?;
+
+        for (src, from) in [(&out, &out), (&hop.join("b"), &hop), (&dangling, &dangling)] {
+            let dst = temp.path().join("dst");
+            fs::create_dir(&dst)?;
+            let err = clone_moved(src, &dst, from, &dst).expect_err("junction leads outside");
+            assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{err}");
+            remove_any(&dst);
+            assert!(!dst.exists());
+        }
+
+        // A tree cloned aside that links elsewhere in its source needs that place in the
+        // destination to exist and to stay inside it
+        let src = temp.path().join("src");
+        fs::create_dir_all(src.join("store/pkg"))?;
+        fs::create_dir(src.join("deps"))?;
+        junction(&src.join("deps/pkg"), &src.join("store/pkg"))?;
+        fs::create_dir(outside.join("pkg"))?;
+        let missing = temp.path().join("missing");
+        let escaping = temp.path().join("escaping");
+        fs::create_dir(&missing)?;
+        fs::create_dir(&escaping)?;
+        junction(&escaping.join("store"), &outside)?;
+        for to in [&missing, &escaping] {
+            let staging = temp.path().join("staging");
+            fs::create_dir(&staging)?;
+            let err = clone_moved(&src.join("deps"), &staging, &src, to)
+                .expect_err("junction target is not safely in the destination");
+            assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{err}");
+            remove_any(&staging);
+        }
+        assert_eq!(fs::read(outside.join("keep"))?, b"outside the cloned tree");
         temp.close()
     }
 

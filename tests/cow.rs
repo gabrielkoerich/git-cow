@@ -2169,6 +2169,92 @@ fn warm_never_writes_through_a_symlink_out_of_the_template() {
     );
 }
 
+// A junction out of the checkout never reaches the extra checkout or a worktree, so cleaning or
+// removing them keeps its target, whatever a tool does with a junction it meets
+#[cfg(windows)]
+#[test]
+fn a_junction_out_of_the_checkout_keeps_its_target() {
+    let (_r, project, scratch) = setup();
+    let p = project.path();
+    let outside = scratch.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("keep"), "keep\n").unwrap();
+    std::fs::create_dir(p.join("src")).unwrap();
+    std::fs::write(p.join("src/main.txt"), "m\n").unwrap();
+    sh(p, &["add", "src"]);
+    sh(p, &["commit", "-q", "-m", "src"]);
+    sh(p, &["push", "-q", "origin", "HEAD:main"]);
+    sh(p, &["fetch", "-q", "origin"]);
+    // One in a tracked folder, which the extra checkout is cloned from, and one in a build folder,
+    // which the warm-up clones
+    dir_link(&outside, &p.join("src/linked"));
+    std::fs::create_dir(p.join("node")).unwrap();
+    dir_link(&outside, &p.join("node/linked"));
+
+    let tpl = scratch.path().join(".git-cow/p");
+    let wt = scratch.path().join("wt");
+    let added = git_cow::add_or_plain(
+        p,
+        &tpl,
+        "origin/main",
+        &wt,
+        Some("wt"),
+        None,
+        &git_cow::Options::default(),
+    )
+    .unwrap();
+    if supported(scratch.path()) {
+        assert!(matches!(added, git_cow::Added::Cloned), "{added:?}");
+    }
+    for dir in [&tpl, &wt] {
+        for link in ["src/linked", "node/linked"] {
+            assert!(
+                dir.join(link).symlink_metadata().is_err(),
+                "{link} reached {}",
+                dir.display()
+            );
+        }
+    }
+    sh(&wt, &["clean", "-fdx"]);
+    if tpl.exists() {
+        sh(&tpl, &["clean", "-fdx"]);
+    }
+    sh(p, &["worktree", "remove", "--force", wt.to_str().unwrap()]);
+    assert!(!wt.exists());
+    assert_eq!(
+        std::fs::read_to_string(outside.join("keep")).unwrap(),
+        "keep\n"
+    );
+}
+
+// A junction inside a build folder, as pnpm makes, points at the same place in each copy
+#[cfg(windows)]
+#[test]
+fn a_junction_inside_a_build_folder_points_into_its_copy() {
+    let (_r, project, scratch) = setup();
+    if !supported(scratch.path()) {
+        return;
+    }
+    let p = project.path();
+    std::fs::create_dir_all(p.join("node/.pnpm/pkg")).unwrap();
+    std::fs::write(p.join("node/.pnpm/pkg/index.js"), "x\n").unwrap();
+    dir_link(&p.join("node/.pnpm/pkg"), &p.join("node/pkg"));
+    let tpl = scratch.path().join(".git-cow/p");
+    let wt = scratch.path().join("wt");
+    git_cow::add(p, &tpl, "origin/main", &wt, Some("wt"), None).unwrap();
+    for dir in [&tpl, &wt] {
+        assert_eq!(
+            std::fs::canonicalize(dir.join("node/pkg")).unwrap(),
+            std::fs::canonicalize(dir.join("node/.pnpm/pkg")).unwrap()
+        );
+    }
+    // Git for Windows leaves a junction it cannot unlink, so only the sources are checked
+    sh(p, &["worktree", "remove", "--force", wt.to_str().unwrap()]);
+    for dir in [p, tpl.as_path()] {
+        assert!(dir.join("node/pkg/index.js").is_file(), "{}", dir.display());
+    }
+}
+
 // git-cow's git calls run on its own paths, never on a repository an inherited GIT_DIR or index names
 #[test]
 fn cli_ignores_an_inherited_git_index() {

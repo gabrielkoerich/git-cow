@@ -69,7 +69,7 @@ Claude Code keeps its own worktrees in the main checkout at `.claude/worktrees/<
 
 ## Windows and ReFS (PowerShell)
 
-The default `cow.root` is under the user profile, often on NTFS. Check the filesystem before choosing a root: for example, `(Get-Volume -DriveLetter R).FileSystem` for drive `R:`. Use a ReFS volume that supports block cloning, such as a ReFS Dev Drive. The template and its worktrees must be on the same volume. Put the main checkout there too if you want to share its build cache. If `cow.base` is set, check it points to the same volume as the worktrees; otherwise the template goes beside the worktree automatically.
+The default `cow.root` is under the user profile, often on NTFS. Check the filesystem before choosing a root: for example, `(Get-Volume -DriveLetter R).FileSystem` for drive `R:`. Use a ReFS volume that supports block cloning, such as a ReFS Dev Drive. The template and its worktrees must be on the same volume. Tell the user that the main checkout must be on that volume to share its build cache. If `cow.base` is set, check it points to the same volume as the worktrees; otherwise the template goes beside the worktree automatically.
 
 Only change `cow.root` with the user's approval, and prefer the repository-local setting. With an approved ReFS root and from the target repository:
 

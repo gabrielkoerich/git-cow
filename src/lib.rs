@@ -941,6 +941,68 @@ pub fn add_with(
     res
 }
 
+/**
+ * Create `wt` as a detached worktree at `commitish`, cloned from the checkout `repo` is in, with
+ * that checkout's gitignored directories as [`Options::share`] allows. It makes and reads no
+ * template, so [`Options::warm_interval`] and [`Options::force`] do nothing here. Like
+ * [`add_with`], refuses a `wt` that exists and is not empty, and on error removes only the
+ * worktree this call created
+ *
+ * # Errors
+ *
+ * When `wt` is [`Occupied`], cloning is [`Unsupported`], which here is also a repository with no
+ * checkout, or a git or file call fails
+ **/
+pub fn add_from_checkout(
+    repo: &Path,
+    wt: &Path,
+    commitish: &str,
+    opts: &Options,
+) -> io::Result<()> {
+    let wt = &absolute(wt)?;
+    if occupied(wt) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            Occupied(wt.clone()),
+        ));
+    }
+    let Ok(top) = git(repo, &["rev-parse", "--show-toplevel"]).map(PathBuf::from) else {
+        return Err(io::Error::other(Unsupported("repository has no checkout")));
+    };
+    let wt_parent = wt
+        .parent()
+        .ok_or_else(|| err("worktree has no parent".into()))?;
+    fs::create_dir_all(wt_parent)?;
+    if !probe(&top, wt_parent)? {
+        return Err(io::Error::other(Unsupported("volume cannot clone files")));
+    }
+    // A cloned submodule `.git` file would point into the checkout's gitdir
+    let tracks_modules =
+        |rev: &str| git(&top, &["cat-file", "-e", &format!("{rev}:.gitmodules")]).is_ok();
+    if top.join(".gitmodules").exists() || tracks_modules("HEAD") || tracks_modules(commitish) {
+        return Err(io::Error::other(Unsupported(
+            "submodules are not supported",
+        )));
+    }
+
+    let was_dir = wt.is_dir();
+    let res = clone_checkout(&top, wt, commitish);
+    if res.is_ok() {
+        // as in add_with, a worktree with no build output is still the worktree asked for
+        let _ = warm_template(&top, wt, &opts.share);
+    } else {
+        let _ = git(
+            &top,
+            &["worktree", "remove", "--force", &wt.to_string_lossy()],
+        );
+        let _ = fs::remove_dir_all(wt);
+        if was_dir {
+            let _ = fs::create_dir(wt);
+        }
+    }
+    res
+}
+
 /// How [`add_or_plain`] made the worktree
 #[derive(Debug)]
 #[expect(

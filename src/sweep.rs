@@ -67,6 +67,23 @@ fn warn_without_squash_check() {
     }
 }
 
+/// "1 worktree and 2 branches", leaving out a count of zero
+fn counts(worktrees: usize, branches: usize) -> String {
+    let count = |n: usize, one: &str, many: &str| match n {
+        0 => None,
+        1 => Some(format!("1 {one}")),
+        _ => Some(format!("{n} {many}")),
+    };
+    let parts: Vec<String> = [
+        count(worktrees, "worktree", "worktrees"),
+        count(branches, "branch", "branches"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    parts.join(" and ")
+}
+
 /// Remove worktrees and delete local branches whose work is in the base, after showing the plan
 pub(crate) fn cleanup(args: &[String]) -> io::Result<()> {
     let mut mode = Mode {
@@ -94,20 +111,17 @@ pub(crate) fn cleanup(args: &[String]) -> io::Result<()> {
         .iter()
         .filter(|i| matches!(i.action(), Action::Remove))
         .collect();
-    let against = format!("against {} ({})", plan.base().name, short(&plan.base().oid));
+    let base = format!("{} ({})", plan.base().name, short(&plan.base().oid));
     if removals.is_empty() {
-        println!("nothing to clean up {against}");
+        println!("nothing to clean up against {base}");
         return Ok(());
     }
     let worktrees = removals.iter().filter(|i| i.path().is_some()).count();
     let branches = removals.iter().filter(|i| i.deletes_branch()).count();
-    let wt_noun = if worktrees == 1 {
-        "worktree"
-    } else {
-        "worktrees"
-    };
-    let br_noun = if branches == 1 { "branch" } else { "branches" };
-    println!("{worktrees} {wt_noun} and {branches} local {br_noun} to remove, {against}");
+    println!(
+        "{} to remove, already merged or squashed into {base}",
+        counts(worktrees, branches)
+    );
     if !confirm(&mode)? {
         return Ok(());
     }
@@ -198,4 +212,17 @@ pub(crate) fn tree(args: &[String]) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_leave_out_zero() {
+        assert_eq!(counts(0, 1), "1 branch");
+        assert_eq!(counts(1, 0), "1 worktree");
+        assert_eq!(counts(1, 13), "1 worktree and 13 branches");
+        assert_eq!(counts(2, 2), "2 worktrees and 2 branches");
+    }
 }

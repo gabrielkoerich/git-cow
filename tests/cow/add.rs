@@ -223,6 +223,41 @@ fn warm_takes_a_merged_worktrees_build_output() {
     assert!(!tpl.join("loose.log").exists());
 }
 
+// A warm asked for by name always runs, even right after another one and inside the interval
+#[test]
+fn warm_runs_again_right_after_a_warm() {
+    let (_r, project, scratch) = setup();
+    if !supported(scratch.path()) {
+        return;
+    }
+    let tpl = scratch.path().join(".git-cow/p");
+    let wt = scratch.path().join("task-7");
+    git_cow::add(
+        project.path(),
+        &tpl,
+        "origin/main",
+        &wt,
+        Some("task-7"),
+        Some("origin/main"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(wt.join("out")).unwrap();
+    let built = |text: &str| {
+        std::fs::write(wt.join("out/dep.bin"), text).unwrap();
+    };
+    let shared = || std::fs::read_to_string(tpl.join("out/dep.bin")).unwrap();
+
+    built("one\n");
+    git_cow::warm(&wt, &tpl).unwrap();
+    assert_eq!(shared(), "one\n");
+    built("two\n");
+    git_cow::warm(&wt, &tpl).unwrap();
+    assert_eq!(shared(), "two\n");
+    built("three\n");
+    git_cow::warm_with(&wt, &tpl, &git_cow::Options::default()).unwrap();
+    assert_eq!(shared(), "three\n");
+}
+
 #[test]
 fn failed_add_never_deletes_a_branch_that_existed() {
     let (_r, project, scratch) = setup();

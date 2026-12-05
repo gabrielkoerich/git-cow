@@ -180,3 +180,24 @@ fn add_from_checkout_refuses_what_it_cannot_clone() {
     assert!(!wt.exists());
     assert_eq!(worktrees(p), 1);
 }
+
+// The probe finds out whether the volume clones by writing a file, which must be gone afterwards
+#[test]
+fn add_from_checkout_leaves_no_probe_file() {
+    let (_r, project, scratch) = setup();
+    let p = project.path();
+    let wt = scratch.path().join("w");
+    let _ = git_cow::add_from_checkout(p, &wt, "HEAD", &git_cow::Options::default());
+    for dir in [
+        p.to_path_buf(),
+        p.join(".git"),
+        scratch.path().to_path_buf(),
+    ] {
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".cow-probe"))
+            .collect();
+        assert!(left.is_empty(), "{left:?} left in {}", dir.display());
+    }
+}

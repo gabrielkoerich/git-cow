@@ -84,7 +84,7 @@ fn err(msg: String) -> io::Error {
 pub struct Options {
     /// Hidden directories shared like any other ignored directory
     pub share: Vec<String>,
-    /// [`add_with`] warms the template from the checkout at most this often, zero means every time
+    /// [`add_with`] and [`warm_if_due`] warm the template at most this often, zero means every time
     /// and `Duration::MAX` never
     pub warm_interval: std::time::Duration,
     /// How many times to pass `--force` to `git worktree add`, which counts it like `-f -f`. Any
@@ -572,6 +572,10 @@ fn keep_pattern(dir: &str) -> String {
 fn cloned_dirs(template: &Path, dirs: &[String]) -> Vec<String> {
     // More would not fit a command line, and the warm-up clones them again as before
     const MAX_ARGS: usize = 100_000;
+    // On Windows the warm-up checks every junction of a directory, so it clones them all itself
+    if cfg!(windows) {
+        return Vec::new();
+    }
     let Ok(root) = fs::canonicalize(template) else {
         return Vec::new();
     };
@@ -585,16 +589,18 @@ fn cloned_dirs(template: &Path, dirs: &[String]) -> Vec<String> {
         })
         .cloned()
         .collect();
-    if kept.iter().map(|d| d.len() + 8).sum::<usize>() > MAX_ARGS {
+    if kept.iter().map(|d| d.len() + 24).sum::<usize>() > MAX_ARGS {
         return Vec::new();
     }
     kept
 }
 
-// Make the extra checkout by cloning the user's checkout, so only files that differ from `start`
-// take disk. Edits, untracked and ignored files are cleaned out, the warm-up adds build output
-// back. The clone of a tracked folder brings the ignored directories inside it, and those named in
-// `keep` stay and are returned, so no one deletes them file by file to clone them again
+/**
+ * Make the extra checkout by cloning the user's checkout, so only files that differ from `start`
+ * take disk. Edits, untracked and ignored files are cleaned out, and the warm-up adds build output
+ * back. The clone of a tracked folder brings the ignored directories inside it. Those named in
+ * `keep` stay and are returned, so no one deletes them file by file to clone them again
+ **/
 fn clone_checkout(
     repo: &Path,
     template: &Path,
@@ -640,8 +646,12 @@ fn clone_checkout(
     for pattern in &patterns {
         clean.extend(["-e", pattern]);
     }
-    git(template, &clean)?;
-    Ok(kept)
+    if !kept.is_empty() && git(template, &clean).is_ok() {
+        return Ok(kept);
+    }
+    // with nothing kept, or a clean the patterns broke, everything goes as it always did
+    git(template, &["clean", "-fdxq"])?;
+    Ok(Vec::new())
 }
 
 // Gitignored directories of a checkout at any depth, which hold whatever its tooling produced.
@@ -746,6 +756,7 @@ pub fn warm(src: &Path, template: &Path) -> io::Result<()> {
 
 /**
  * [`warm`] with your own [`Options`]. It always warms, the interval only applies to [`add_with`]
+ * and [`warm_if_due`]
  *
  * # Errors
  *
@@ -767,7 +778,9 @@ pub fn warm_with(src: &Path, template: &Path, opts: &Options) -> io::Result<()> 
 /**
  * [`warm_with`] only when the last warm of `template` is older than [`Options::warm_interval`], as
  * [`add_with`] decides it, and returns whether it warmed. A warm deletes the template's old copy of
- * every gitignored directory file by file, so a caller that warms after each job calls this
+ * every gitignored directory file by file, so a caller that warms after each job calls this.
+ * Every warm counts, also the one [`add_with`] does from the checkout. A caller that wants its
+ * worktrees' build output passes `Duration::MAX` to [`add_with`], or that warm takes the turn
  *
  * # Errors
  *
@@ -847,7 +860,7 @@ fn stamp_path(template: &Path) -> PathBuf {
 }
 
 fn stamp(template: &Path) -> io::Result<()> {
-    // writing an empty file again leaves its old time on some volumes, so the time is set too
+    // ReFS keeps the old time when an empty file is written again, so the time is set too
     File::create(stamp_path(template))?.set_modified(std::time::SystemTime::now())
 }
 

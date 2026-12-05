@@ -536,7 +536,7 @@ fn refresh_template(repo: &Path, template: &Path, start: &str) -> io::Result<()>
         return Ok(());
     }
     discard(template);
-    if clone_checkout(repo, template, start).is_ok() {
+    if clone_checkout(repo, template, start, &[]).is_ok() {
         return Ok(());
     }
     discard(template);
@@ -554,9 +554,53 @@ fn refresh_template(repo: &Path, template: &Path, start: &str) -> io::Result<()>
     Ok(())
 }
 
+// The `git clean -e` pattern for one directory, a gitignore pattern anchored at the top
+fn keep_pattern(dir: &str) -> String {
+    let mut pattern = String::from("/");
+    for c in dir.chars() {
+        if matches!(c, '\\' | '*' | '?' | '[' | ']') {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    pattern.push('/');
+    pattern
+}
+
+// Which of `dirs` the clone already holds as build output: a real directory inside `template`
+// with no file its commit tracks
+fn cloned_dirs(template: &Path, dirs: &[String]) -> Vec<String> {
+    // More would not fit a command line, and the warm-up clones them again as before
+    const MAX_ARGS: usize = 100_000;
+    let Ok(root) = fs::canonicalize(template) else {
+        return Vec::new();
+    };
+    let kept: Vec<String> = dirs
+        .iter()
+        .filter(|dir| {
+            let dst = template.join(dir);
+            fs::symlink_metadata(&dst).is_ok_and(|m| m.is_dir())
+                && within(&root, &dst)
+                && git(template, &["ls-files", "--", dir]).is_ok_and(|tracked| tracked.is_empty())
+        })
+        .cloned()
+        .collect();
+    if kept.iter().map(|d| d.len() + 8).sum::<usize>() > MAX_ARGS {
+        return Vec::new();
+    }
+    kept
+}
+
 // Make the extra checkout by cloning the user's checkout, so only files that differ from `start`
-// take disk. Edits, untracked and ignored files are cleaned out, the warm-up adds build output back
-fn clone_checkout(repo: &Path, template: &Path, start: &str) -> io::Result<()> {
+// take disk. Edits, untracked and ignored files are cleaned out, the warm-up adds build output
+// back. The clone of a tracked folder brings the ignored directories inside it, and those named in
+// `keep` stay and are returned, so no one deletes them file by file to clone them again
+fn clone_checkout(
+    repo: &Path,
+    template: &Path,
+    start: &str,
+    keep: &[String],
+) -> io::Result<Vec<String>> {
     let top = PathBuf::from(git(repo, &["rev-parse", "--show-toplevel"])?);
     let parent = template
         .parent()
@@ -590,8 +634,14 @@ fn clone_checkout(repo: &Path, template: &Path, start: &str) -> io::Result<()> {
     )?;
     let _ = git(template, &["update-index", "-q", "--refresh"]);
     git(template, &["reset", "--hard", "-q"])?;
-    git(template, &["clean", "-fdxq"])?;
-    Ok(())
+    let kept = cloned_dirs(template, keep);
+    let patterns: Vec<String> = kept.iter().map(|d| keep_pattern(d)).collect();
+    let mut clean = vec!["clean", "-fdxq"];
+    for pattern in &patterns {
+        clean.extend(["-e", pattern]);
+    }
+    git(template, &clean)?;
+    Ok(kept)
 }
 
 // Gitignored directories of a checkout at any depth, which hold whatever its tooling produced.
@@ -645,11 +695,16 @@ fn absolute(path: &Path) -> io::Result<PathBuf> {
 // Swap a clone of each ignored directory of `src` into the template. Loose ignored files stay
 // out, so local secrets such as .env never reach a worktree
 fn warm_template(src: &Path, template: &Path, share: &[String]) -> io::Result<()> {
+    warm_dirs(src, template, &ignored_dirs(src, share)?)
+}
+
+// Swap a clone of each of `dirs`, ignored directories of `src`, into the template
+fn warm_dirs(src: &Path, template: &Path, dirs: &[String]) -> io::Result<()> {
     let staging = beside(template, "warm");
     let root = fs::canonicalize(template)?;
-    for dir in ignored_dirs(src, share)? {
+    for dir in dirs {
         // A directory the template commit tracks is not build output
-        if !git(template, &["ls-files", "--", &dir])
+        if !git(template, &["ls-files", "--", dir])
             .unwrap_or_default()
             .is_empty()
         {
@@ -659,8 +714,8 @@ fn warm_template(src: &Path, template: &Path, share: &[String]) -> io::Result<()
         fs::create_dir_all(&staging)?;
         // One directory that cannot be cloned only costs that directory's sharing
         let _ = (|| {
-            clone_moved(&src.join(&dir), &staging, src, template)?;
-            let dst = template.join(&dir);
+            clone_moved(&src.join(dir), &staging, src, template)?;
+            let dst = template.join(dir);
             // a tracked symlink on the way would lead the swap out of the template
             if !within(&root, &dst) {
                 return Ok(());
@@ -669,7 +724,7 @@ fn warm_template(src: &Path, template: &Path, share: &[String]) -> io::Result<()
             if let Some(parent) = dst.parent() {
                 fs::create_dir_all(parent)?;
             }
-            let base = Path::new(&dir).file_name().unwrap_or_default();
+            let base = Path::new(dir).file_name().unwrap_or_default();
             fs::rename(staging.join(base), dst)
         })();
         let _ = fs::remove_dir_all(&staging);
@@ -1042,21 +1097,26 @@ pub fn add_from_checkout(
     }
 
     let was_dir = wt.is_dir();
-    let res = clone_checkout(&top, wt, commitish);
-    if res.is_ok() {
-        // as in add_with, a worktree with no build output is still the worktree asked for
-        let _ = warm_template(&top, wt, &opts.share);
-    } else {
-        let _ = git(
-            &top,
-            &["worktree", "remove", "--force", &wt.to_string_lossy()],
-        );
-        let _ = fs::remove_dir_all(wt);
-        if was_dir {
-            let _ = fs::create_dir(wt);
+    let dirs = ignored_dirs(&top, &opts.share).unwrap_or_default();
+    match clone_checkout(&top, wt, commitish, &dirs) {
+        Ok(kept) => {
+            let rest: Vec<String> = dirs.into_iter().filter(|d| !kept.contains(d)).collect();
+            // as in add_with, a worktree with no build output is still the worktree asked for
+            let _ = warm_dirs(&top, wt, &rest);
+            Ok(())
+        }
+        Err(e) => {
+            let _ = git(
+                &top,
+                &["worktree", "remove", "--force", &wt.to_string_lossy()],
+            );
+            let _ = fs::remove_dir_all(wt);
+            if was_dir {
+                let _ = fs::create_dir(wt);
+            }
+            Err(e)
         }
     }
-    res
 }
 
 /// How [`add_or_plain`] made the worktree

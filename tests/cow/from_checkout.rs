@@ -258,3 +258,58 @@ fn add_from_a_linked_worktree_never_writes_in_its_root() {
     res.unwrap();
     assert!(clean(&wt));
 }
+
+// A nested build folder comes with the clone of its tracked parent and stays. Cleaning it out to
+// clone it again deletes every file in it, and fails on a folder a tool made read-only
+#[cfg(unix)]
+#[test]
+fn add_from_checkout_keeps_the_nested_build_output_it_cloned() {
+    let uid = Command::new("id").arg("-u").output().unwrap();
+    if String::from_utf8_lossy(&uid.stdout).trim() == "0" {
+        return;
+    }
+    let (_r, project, scratch) = setup();
+    if !supported(scratch.path()) {
+        return;
+    }
+    let p = project.path();
+    std::fs::create_dir_all(p.join("pkg/a")).unwrap();
+    std::fs::write(p.join("pkg/a/x.txt"), "x\n").unwrap();
+    sh(p, &["add", "."]);
+    sh(p, &["commit", "-q", "-m", "pkg"]);
+    std::fs::create_dir_all(p.join("pkg/a/node/mod")).unwrap();
+    std::fs::write(p.join("pkg/a/node/mod/dep.bin"), "nested\n").unwrap();
+    // a name git reads as a pattern
+    std::fs::create_dir_all(p.join("pkg/b[1]*/node/mod")).unwrap();
+    std::fs::write(p.join("pkg/b[1]*/node/mod/dep.bin"), "odd\n").unwrap();
+    std::fs::create_dir_all(p.join("pkg/a/.local")).unwrap();
+    std::fs::write(p.join("pkg/a/.local/settings"), "x\n").unwrap();
+    std::fs::write(p.join("pkg/a/.env"), "secret\n").unwrap();
+    std::fs::write(p.join("pkg/a/untracked.txt"), "u\n").unwrap();
+    // as a Go module cache does
+    deny_writes(&p.join("pkg/a/node/mod"));
+    deny_writes(&p.join("pkg/b[1]*/node/mod"));
+
+    let wt = scratch.path().join("w");
+    let res = git_cow::add_from_checkout(p, &wt, "HEAD", &git_cow::Options::default());
+    for dir in [p, wt.as_path()] {
+        for locked in ["pkg/a/node/mod", "pkg/b[1]*/node/mod"] {
+            if dir.join(locked).exists() {
+                allow_writes(&dir.join(locked));
+            }
+        }
+    }
+    res.unwrap();
+    assert!(clean(&wt), "the worktree must match its commit");
+    assert_eq!(
+        std::fs::read_to_string(wt.join("pkg/a/node/mod/dep.bin")).unwrap(),
+        "nested\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt.join("pkg/b[1]*/node/mod/dep.bin")).unwrap(),
+        "odd\n"
+    );
+    assert!(!wt.join("pkg/a/.local").exists(), "hidden dir was copied");
+    assert!(!wt.join("pkg/a/.env").exists(), "nested secret was copied");
+    assert!(!wt.join("pkg/a/untracked.txt").exists());
+}

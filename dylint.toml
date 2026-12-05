@@ -1,2 +1,9 @@
 [workspace.metadata.dylint]
-libraries = [{ git = "https://github.com/gabrielkoerich/dylint-lints", tag = "v0.1.0", pattern = "use_in_fn" }]
+libraries = [
+    { git = "https://github.com/gabrielkoerich/dylint-lints", tag = "v0.2.0", pattern = "use_in_fn" },
+    { git = "https://github.com/gabrielkoerich/dylint-lints", tag = "v0.2.0", pattern = "long_file" },
+    { git = "https://github.com/gabrielkoerich/dylint-lints", tag = "v0.2.0", pattern = "wide_directory" },
+    { git = "https://github.com/gabrielkoerich/dylint-lints", tag = "v0.2.0", pattern = "module_cycle" },
+    { git = "https://github.com/gabrielkoerich/dylint-lints", tag = "v0.2.0", pattern = "tangle" },
+    { git = "https://github.com/gabrielkoerich/dylint-lints", tag = "v0.2.0", pattern = "field_leak" },
+]

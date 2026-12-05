@@ -847,7 +847,8 @@ fn stamp_path(template: &Path) -> PathBuf {
 }
 
 fn stamp(template: &Path) -> io::Result<()> {
-    fs::write(stamp_path(template), b"")
+    // writing an empty file again leaves its old time on some volumes, so the time is set too
+    File::create(stamp_path(template))?.set_modified(std::time::SystemTime::now())
 }
 
 // Whether a warm is due: every time for a zero interval, never for `Duration::MAX`

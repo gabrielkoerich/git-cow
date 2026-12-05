@@ -84,6 +84,8 @@ git_cow::add_with(repo, checkout, "origin/main", worktree, Some("feat/x"), None,
 
 `Options::from_repo(repo)` returns the options the CLI uses: the defaults plus `cow.share` and `cow.warmInterval` from git config. A `warm_interval` of `Duration::MAX` never warms the extra checkout from your checkout, the same as `cow.warmInterval never`.
 
+`git_cow::warm` and `warm_with` always warm. Each warm deletes the extra checkout's old copy of every gitignored folder file by file, then clones the new one. A tool that warms after every job calls `git_cow::warm_if_due(worktree, checkout, &opts)`, which warms only when the last warm is older than `warm_interval` and returns whether it did.
+
 `git_cow::remove_template(repo, checkout)` removes the extra checkout, its entry in `git worktree list`, and the lock and stamp files next to it. Call it only when no `add` or `warm` on that extra checkout can run.
 
 `add_with`, `warm_with` and `remove_template` leave alone a path that is not an extra checkout git-cow made, and return an error holding a `Foreign` that names its kind. `Options::force` lets `add_with` replace only `Foreign::Files`, a file or a folder of untracked files. Its value is how many times `--force` goes to `git worktree add`.

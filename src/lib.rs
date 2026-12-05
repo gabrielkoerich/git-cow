@@ -765,6 +765,36 @@ pub fn warm_with(src: &Path, template: &Path, opts: &Options) -> io::Result<()> 
 }
 
 /**
+ * [`warm_with`] only when the last warm of `template` is older than [`Options::warm_interval`], as
+ * [`add_with`] decides it, and returns whether it warmed. A warm deletes the template's old copy of
+ * every gitignored directory file by file, so a caller that warms after each job calls this
+ *
+ * # Errors
+ *
+ * As [`warm_with`]
+ **/
+pub fn warm_if_due(src: &Path, template: &Path, opts: &Options) -> io::Result<bool> {
+    let template = &absolute(template)?;
+    if !template.join(".git").exists() {
+        return Err(err(format!("no template at {}", template.display())));
+    }
+    if let Some(f) = foreign(template) {
+        return Err(io::Error::other(f));
+    }
+    // before the lock, so a caller never waits for another one's warm only to skip its own
+    if !warm_due(template, opts.warm_interval) {
+        return Ok(false);
+    }
+    let _lock = lock_template(template)?;
+    if !warm_due(template, opts.warm_interval) {
+        return Ok(false);
+    }
+    warm_template(src, template, &opts.share)?;
+    stamp(template)?;
+    Ok(true)
+}
+
+/**
  * Remove `template`, its registration in `repo`, and the lock, stamp and staging files next to it.
  * A path that is not an extra checkout git-cow made fails with [`Foreign`] and stays. Call it
  * only when no [`add`] or [`warm`] on this template can run: one waiting for the lock would get a
@@ -818,6 +848,12 @@ fn stamp_path(template: &Path) -> PathBuf {
 
 fn stamp(template: &Path) -> io::Result<()> {
     fs::write(stamp_path(template), b"")
+}
+
+// Whether a warm is due: every time for a zero interval, never for `Duration::MAX`
+fn warm_due(template: &Path, interval: std::time::Duration) -> bool {
+    interval != std::time::Duration::MAX
+        && (interval.is_zero() || !warmed_within(template, interval))
 }
 
 fn warmed_within(template: &Path, interval: std::time::Duration) -> bool {
@@ -1010,8 +1046,7 @@ pub fn add_with(
     }
     // Re-cloning big caches on every add costs seconds, and a template an hour old only means a
     // little more rebuilding. Bare repositories have no ignored files, so nothing changes for them
-    let never = opts.warm_interval == std::time::Duration::MAX;
-    if !never && (opts.warm_interval.is_zero() || !warmed_within(template, opts.warm_interval)) {
+    if warm_due(template, opts.warm_interval) {
         let _ = warm_template(repo, template, &opts.share);
         let _ = stamp(template);
     }

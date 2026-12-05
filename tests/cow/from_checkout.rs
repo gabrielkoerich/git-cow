@@ -3,7 +3,9 @@
 use std::path::Path;
 use std::process::Command;
 
-use crate::support::{clean, rev, setup, sh, supported, with_gitmodules};
+use crate::support::{
+    allow_writes, clean, deny_writes, rev, setup, sh, supported, with_gitmodules,
+};
 
 fn worktrees(repo: &Path) -> usize {
     let out = Command::new("git")
@@ -200,4 +202,59 @@ fn add_from_checkout_leaves_no_probe_file() {
             .collect();
         assert!(left.is_empty(), "{left:?} left in {}", dir.display());
     }
+}
+
+// Editors and build tools watch the working copy, so the probe must not create a file in its root
+#[test]
+fn add_from_checkout_never_writes_in_the_checkout_root() {
+    #[cfg(unix)]
+    {
+        let uid = Command::new("id").arg("-u").output().unwrap();
+        // root writes through mode 555
+        if String::from_utf8_lossy(&uid.stdout).trim() == "0" {
+            return;
+        }
+    }
+    let (_r, project, scratch) = setup();
+    if !supported(scratch.path()) {
+        return;
+    }
+    let p = project.path();
+    let wt = scratch.path().join("w");
+    deny_writes(p);
+    let res = git_cow::add_from_checkout(p, &wt, "HEAD", &git_cow::Options::default());
+    allow_writes(p);
+    res.unwrap();
+    assert!(clean(&wt));
+}
+
+// A linked worktree has a `.git` file, and its git directory is in the main checkout
+#[cfg(unix)]
+#[test]
+fn add_from_a_linked_worktree_never_writes_in_its_root() {
+    let uid = Command::new("id").arg("-u").output().unwrap();
+    if String::from_utf8_lossy(&uid.stdout).trim() == "0" {
+        return;
+    }
+    let (_r, project, scratch) = setup();
+    if !supported(scratch.path()) {
+        return;
+    }
+    let linked = scratch.path().join("linked");
+    sh(
+        project.path(),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            linked.to_str().unwrap(),
+        ],
+    );
+    let wt = scratch.path().join("w");
+    deny_writes(&linked);
+    let res = git_cow::add_from_checkout(&linked, &wt, "HEAD", &git_cow::Options::default());
+    allow_writes(&linked);
+    res.unwrap();
+    assert!(clean(&wt));
 }

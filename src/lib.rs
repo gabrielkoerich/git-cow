@@ -8,6 +8,8 @@ use std::fs::{self, File};
 use std::io;
 #[cfg(target_os = "macos")]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{LazyLock, Mutex, PoisonError};
@@ -254,6 +256,36 @@ fn probe(src_dir: &Path, dst_dir: &Path) -> io::Result<bool> {
             dst_dir.display()
         ))
     })
+}
+
+#[cfg(unix)]
+fn same_volume(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    a.dev() == b.dev()
+}
+
+#[cfg(not(unix))]
+fn same_volume(_: &fs::Metadata, _: &fs::Metadata) -> bool {
+    true
+}
+
+// Where to probe a checkout from: its git directory when that is on the checkout's volume, so the
+// probe file never shows up in the working copy that editors and build tools watch
+fn probe_dir(top: &Path) -> PathBuf {
+    let inside = top.join(".git");
+    let git_dir = if fs::symlink_metadata(&inside).is_ok_and(|m| m.is_dir()) {
+        Some(inside)
+    } else if cfg!(unix) {
+        // a linked worktree keeps its git directory in the main checkout, maybe on another volume
+        git(top, &["rev-parse", "--absolute-git-dir"])
+            .ok()
+            .map(PathBuf::from)
+    } else {
+        None
+    };
+    match (git_dir, fs::metadata(top)) {
+        (Some(g), Ok(t)) if fs::metadata(&g).is_ok_and(|m| m.is_dir() && same_volume(&m, &t)) => g,
+        _ => top.to_path_buf(),
+    }
 }
 
 // A file next to the template, `.<name>.<ext>`
@@ -529,7 +561,7 @@ fn clone_checkout(repo: &Path, template: &Path, start: &str) -> io::Result<()> {
     let parent = template
         .parent()
         .ok_or_else(|| err("template has no parent".into()))?;
-    if !can_clone(&top, parent) {
+    if !can_clone(&probe_dir(&top), parent) {
         return Err(err("checkout and template cannot share blocks".into()));
     }
     git(
@@ -997,7 +1029,7 @@ pub fn add_from_checkout(
         .parent()
         .ok_or_else(|| err("worktree has no parent".into()))?;
     fs::create_dir_all(wt_parent)?;
-    if !probe(&top, wt_parent)? {
+    if !probe(&probe_dir(&top), wt_parent)? {
         return Err(io::Error::other(Unsupported("volume cannot clone files")));
     }
     // A cloned submodule `.git` file would point into the checkout's gitdir

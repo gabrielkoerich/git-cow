@@ -860,8 +860,11 @@ fn stamp_path(template: &Path) -> PathBuf {
 }
 
 fn stamp(template: &Path) -> io::Result<()> {
-    // ReFS keeps the old time when an empty file is written again, so the time is set too
-    File::create(stamp_path(template))?.set_modified(std::time::SystemTime::now())
+    let file = File::create(stamp_path(template))?;
+    // ReFS keeps the old time when an empty file is written again, so the time is set too.
+    // Only the file's owner may set it, and elsewhere the write already did
+    let _ = file.set_modified(std::time::SystemTime::now());
+    Ok(())
 }
 
 // Whether a warm is due: every time for a zero interval, never for `Duration::MAX`

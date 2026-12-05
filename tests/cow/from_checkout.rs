@@ -3,7 +3,9 @@
 use std::path::Path;
 use std::process::Command;
 
-use crate::support::{clean, rev, setup, sh, supported, with_gitmodules};
+use crate::support::{
+    allow_writes, clean, deny_writes, rev, setup, sh, supported, with_gitmodules,
+};
 
 fn worktrees(repo: &Path) -> usize {
     let out = Command::new("git")
@@ -179,4 +181,135 @@ fn add_from_checkout_refuses_what_it_cannot_clone() {
 
     assert!(!wt.exists());
     assert_eq!(worktrees(p), 1);
+}
+
+// The probe finds out whether the volume clones by writing a file, which must be gone afterwards
+#[test]
+fn add_from_checkout_leaves_no_probe_file() {
+    let (_r, project, scratch) = setup();
+    let p = project.path();
+    let wt = scratch.path().join("w");
+    let _ = git_cow::add_from_checkout(p, &wt, "HEAD", &git_cow::Options::default());
+    for dir in [
+        p.to_path_buf(),
+        p.join(".git"),
+        scratch.path().to_path_buf(),
+    ] {
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".cow-probe"))
+            .collect();
+        assert!(left.is_empty(), "{left:?} left in {}", dir.display());
+    }
+}
+
+// Editors and build tools watch the working copy, so the probe must not create a file in its root
+#[test]
+fn add_from_checkout_never_writes_in_the_checkout_root() {
+    #[cfg(unix)]
+    {
+        let uid = Command::new("id").arg("-u").output().unwrap();
+        // root writes through mode 555
+        if String::from_utf8_lossy(&uid.stdout).trim() == "0" {
+            return;
+        }
+    }
+    let (_r, project, scratch) = setup();
+    if !supported(scratch.path()) {
+        return;
+    }
+    let p = project.path();
+    let wt = scratch.path().join("w");
+    deny_writes(p);
+    let res = git_cow::add_from_checkout(p, &wt, "HEAD", &git_cow::Options::default());
+    allow_writes(p);
+    res.unwrap();
+    assert!(clean(&wt));
+}
+
+// A linked worktree has a `.git` file, and its git directory is in the main checkout
+#[cfg(unix)]
+#[test]
+fn add_from_a_linked_worktree_never_writes_in_its_root() {
+    let uid = Command::new("id").arg("-u").output().unwrap();
+    if String::from_utf8_lossy(&uid.stdout).trim() == "0" {
+        return;
+    }
+    let (_r, project, scratch) = setup();
+    if !supported(scratch.path()) {
+        return;
+    }
+    let linked = scratch.path().join("linked");
+    sh(
+        project.path(),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            linked.to_str().unwrap(),
+        ],
+    );
+    let wt = scratch.path().join("w");
+    deny_writes(&linked);
+    let res = git_cow::add_from_checkout(&linked, &wt, "HEAD", &git_cow::Options::default());
+    allow_writes(&linked);
+    res.unwrap();
+    assert!(clean(&wt));
+}
+
+// A nested build folder comes with the clone of its tracked parent and stays. Cleaning it out to
+// clone it again deletes every file in it, and fails on a folder a tool made read-only
+#[cfg(unix)]
+#[test]
+fn add_from_checkout_keeps_the_nested_build_output_it_cloned() {
+    let uid = Command::new("id").arg("-u").output().unwrap();
+    if String::from_utf8_lossy(&uid.stdout).trim() == "0" {
+        return;
+    }
+    let (_r, project, scratch) = setup();
+    if !supported(scratch.path()) {
+        return;
+    }
+    let p = project.path();
+    std::fs::create_dir_all(p.join("pkg/a")).unwrap();
+    std::fs::write(p.join("pkg/a/x.txt"), "x\n").unwrap();
+    sh(p, &["add", "."]);
+    sh(p, &["commit", "-q", "-m", "pkg"]);
+    std::fs::create_dir_all(p.join("pkg/a/node/mod")).unwrap();
+    std::fs::write(p.join("pkg/a/node/mod/dep.bin"), "nested\n").unwrap();
+    // a name git reads as a pattern
+    std::fs::create_dir_all(p.join("pkg/b[1]*/node/mod")).unwrap();
+    std::fs::write(p.join("pkg/b[1]*/node/mod/dep.bin"), "odd\n").unwrap();
+    std::fs::create_dir_all(p.join("pkg/a/.local")).unwrap();
+    std::fs::write(p.join("pkg/a/.local/settings"), "x\n").unwrap();
+    std::fs::write(p.join("pkg/a/.env"), "secret\n").unwrap();
+    std::fs::write(p.join("pkg/a/untracked.txt"), "u\n").unwrap();
+    // as a Go module cache does
+    deny_writes(&p.join("pkg/a/node/mod"));
+    deny_writes(&p.join("pkg/b[1]*/node/mod"));
+
+    let wt = scratch.path().join("w");
+    let res = git_cow::add_from_checkout(p, &wt, "HEAD", &git_cow::Options::default());
+    for dir in [p, wt.as_path()] {
+        for locked in ["pkg/a/node/mod", "pkg/b[1]*/node/mod"] {
+            if dir.join(locked).exists() {
+                allow_writes(&dir.join(locked));
+            }
+        }
+    }
+    res.unwrap();
+    assert!(clean(&wt), "the worktree must match its commit");
+    assert_eq!(
+        std::fs::read_to_string(wt.join("pkg/a/node/mod/dep.bin")).unwrap(),
+        "nested\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt.join("pkg/b[1]*/node/mod/dep.bin")).unwrap(),
+        "odd\n"
+    );
+    assert!(!wt.join("pkg/a/.local").exists(), "hidden dir was copied");
+    assert!(!wt.join("pkg/a/.env").exists(), "nested secret was copied");
+    assert!(!wt.join("pkg/a/untracked.txt").exists());
 }

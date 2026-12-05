@@ -223,6 +223,96 @@ fn warm_takes_a_merged_worktrees_build_output() {
     assert!(!tpl.join("loose.log").exists());
 }
 
+// A warm asked for by name always runs, even right after another one and inside the interval
+#[test]
+fn warm_runs_again_right_after_a_warm() {
+    let (_r, project, scratch) = setup();
+    if !supported(scratch.path()) {
+        return;
+    }
+    let tpl = scratch.path().join(".git-cow/p");
+    let wt = scratch.path().join("task-7");
+    git_cow::add(
+        project.path(),
+        &tpl,
+        "origin/main",
+        &wt,
+        Some("task-7"),
+        Some("origin/main"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(wt.join("out")).unwrap();
+    let built = |text: &str| {
+        std::fs::write(wt.join("out/dep.bin"), text).unwrap();
+    };
+    let shared = || std::fs::read_to_string(tpl.join("out/dep.bin")).unwrap();
+
+    built("one\n");
+    git_cow::warm(&wt, &tpl).unwrap();
+    assert_eq!(shared(), "one\n");
+    built("two\n");
+    git_cow::warm(&wt, &tpl).unwrap();
+    assert_eq!(shared(), "two\n");
+    built("three\n");
+    git_cow::warm_with(&wt, &tpl, &git_cow::Options::default()).unwrap();
+    assert_eq!(shared(), "three\n");
+}
+
+// A warm deletes the template's old build output file by file, so a caller that warms after every
+// job asks only when one is due
+#[test]
+fn warm_if_due_skips_a_warm_inside_the_interval() {
+    let (_r, project, scratch) = setup();
+    if !supported(scratch.path()) {
+        return;
+    }
+    let tpl = scratch.path().join(".git-cow/p");
+    let wt = scratch.path().join("task-8");
+    git_cow::add(
+        project.path(),
+        &tpl,
+        "origin/main",
+        &wt,
+        Some("task-8"),
+        Some("origin/main"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(wt.join("out")).unwrap();
+    let built = |text: &str| {
+        std::fs::write(wt.join("out/dep.bin"), text).unwrap();
+    };
+    let shared = || std::fs::read_to_string(tpl.join("out/dep.bin")).unwrap();
+    let with = |warm_interval| git_cow::Options {
+        warm_interval,
+        ..Default::default()
+    };
+    let hour = std::time::Duration::from_secs(3600);
+
+    // the add warmed a moment ago
+    built("one\n");
+    assert!(!git_cow::warm_if_due(&wt, &tpl, &with(hour)).unwrap());
+    assert!(!tpl.join("out").exists(), "a warm ran inside the interval");
+    assert!(git_cow::warm_if_due(&wt, &tpl, &with(std::time::Duration::ZERO)).unwrap());
+    assert_eq!(shared(), "one\n");
+
+    built("two\n");
+    assert!(!git_cow::warm_if_due(&wt, &tpl, &with(std::time::Duration::MAX)).unwrap());
+    assert_eq!(shared(), "one\n");
+    let stamp = std::fs::File::options()
+        .write(true)
+        .open(scratch.path().join(".git-cow/.p.warmed"))
+        .unwrap();
+    stamp
+        .set_modified(std::time::SystemTime::now() - 2 * hour)
+        .unwrap();
+    assert!(git_cow::warm_if_due(&wt, &tpl, &with(hour)).unwrap());
+    assert_eq!(shared(), "two\n");
+    assert!(!git_cow::warm_if_due(&wt, &tpl, &with(hour)).unwrap());
+
+    let missing = scratch.path().join("no-template");
+    assert!(git_cow::warm_if_due(&wt, &missing, &with(hour)).is_err());
+}
+
 #[test]
 fn failed_add_never_deletes_a_branch_that_existed() {
     let (_r, project, scratch) = setup();

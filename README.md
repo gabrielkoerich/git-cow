@@ -88,6 +88,8 @@ git_cow::add_with(repo, checkout, "origin/main", worktree, Some("feat/x"), None,
 
 `git_cow::add_or_plain` takes the arguments of `add_with` and runs `git worktree add` with the same path, branch and commit when cloning fails. It returns `Added::Cloned`, or `Added::Plain` with the reason. `is_unsupported` on that reason tells an expected fallback, a volume that cannot clone or a repository with submodules, from a clone that failed and is worth a warning. A path `is_refused` returns the error with no plain worktree.
 
+`git_cow::add_from_checkout(repo, worktree, "origin/main", &opts)` makes a detached worktree at a commit with no extra checkout. It clones the tracked files and the shared gitignored folders from the checkout `repo` is in, so only the worktree is left on disk and its build output is as new as that checkout's. It cleans the clone on every call, work an extra checkout does once, and that takes longer in a repository with gitignored folders inside tracked ones. It returns `Unsupported` for a volume that cannot clone, a repository with submodules and a bare repository, and it never falls back. Run `git worktree add --detach` yourself when you want a plain worktree.
+
 `git_cow::cleanup` is what `git cow cleanup` and `git cow tree` run, for tools that manage worktrees themselves:
 
 ```rust

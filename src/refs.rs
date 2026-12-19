@@ -8,6 +8,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt, symlink_dir, symlink_file};
 use std::path::{Path, PathBuf};
 
+use crate::{Unsupported, is_unsupported};
 use win32::{
     FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
     FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
@@ -34,11 +35,14 @@ struct Links {
     to: PathBuf,
 }
 
+// A link the clone refuses to copy: an expected fallback for a caller, which `is_unsupported`
+// tells from a failed clone
+fn refused(why: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, Unsupported(why))
+}
+
 fn outside() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::Unsupported,
-        "junction leads out of the cloned folder",
-    )
+    refused("junction leads out of the cloned folder")
 }
 
 impl Links {
@@ -116,7 +120,14 @@ fn clone_with(
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "source has no name"))?;
     links()
         .and_then(|links| clone_entry(src, &dst_dir.join(name), &links))
-        .map_err(|e| io::Error::new(e.kind(), format!("block clone {}: {e}", src.display())))
+        .map_err(|e| {
+            // A refusal keeps its type, which the context would hide from `is_unsupported`
+            if is_unsupported(&e) {
+                e
+            } else {
+                io::Error::new(e.kind(), format!("block clone {}: {e}", src.display()))
+            }
+        })
 }
 
 fn cluster_size(info: &IntegrityInformation) -> io::Result<u64> {
@@ -174,10 +185,7 @@ fn junction_record(target: &Path) -> io::Result<Vec<u8>> {
     let dos = wide.strip_prefix(VERBATIM.as_slice()).unwrap_or(&wide);
     let drive = |letter: u16| u8::try_from(letter).is_ok_and(|l| l.is_ascii_alphabetic());
     if !matches!(dos, [letter, 0x3a, 0x5c, ..] if drive(*letter)) {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "junction target is not on a drive letter",
-        ));
+        return Err(refused("junction target is not on a drive letter"));
     }
     win32::mount_point_record(dos)
 }
@@ -208,10 +216,8 @@ fn clone_reparse_point(
             symlink_dir(fs::read_link(src)?, dst)
         }
         IO_REPARSE_TAG_SYMLINK => symlink_file(fs::read_link(src)?, dst),
-        _ => Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "unsupported reparse point",
-        )),
+        IO_REPARSE_TAG_MOUNT_POINT => Err(refused("mounted volume")),
+        _ => Err(refused("unsupported reparse point")),
     }
 }
 
@@ -486,6 +492,7 @@ mod tests {
         let unc = junction_record(Path::new(r"\\server\share\dir"))
             .expect_err("a junction cannot point at a share");
         assert_eq!(unc.kind(), io::ErrorKind::Unsupported);
+        assert!(is_unsupported(&unc), "{unc}");
         temp.close()
     }
 
@@ -563,6 +570,7 @@ mod tests {
             fs::create_dir(&dst)?;
             let err = clone_moved(src, &dst, from, &dst).expect_err("junction leads outside");
             assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{err}");
+            assert!(is_unsupported(&err), "{err}");
             remove_any(&dst);
             assert!(!dst.exists());
         }
@@ -585,6 +593,7 @@ mod tests {
             let err = clone_moved(&src.join("deps"), &staging, &src, to)
                 .expect_err("junction target is not safely in the destination");
             assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{err}");
+            assert!(is_unsupported(&err), "{err}");
             remove_any(&staging);
         }
         assert_eq!(fs::read(outside.join("keep"))?, b"outside the cloned tree");

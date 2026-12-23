@@ -5,13 +5,13 @@ use std::collections::HashMap;
 #[cfg(target_os = "macos")]
 use std::ffi::{CString, c_char, c_int};
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Write};
 #[cfg(target_os = "macos")]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{LazyLock, Mutex, PoisonError};
 
 pub mod cleanup;
@@ -90,6 +90,17 @@ pub struct Options {
     /// How many times to pass `--force` to `git worktree add`, which counts it like `-f -f`. Any
     /// count also lets [`add_with`] replace [`Foreign::Files`], and never another kind
     pub force: u8,
+    /// `git worktree add -B`: `new_branch` may exist, and moves to the worktree's commit
+    pub reset_branch: bool,
+    /// More options for `git worktree add`, such as `--detach`, `--lock` or `--track`. An add with
+    /// `--orphan` fails, since a clone needs a commit
+    pub git_args: Vec<String>,
+    /// Hide what `git worktree add` prints, "Preparing worktree" on stderr and "HEAD is now at" on
+    /// stdout. On by default
+    pub quiet: bool,
+    /// Run the `post-checkout` hook in the new worktree and ignore its exit status. On by default.
+    /// A caller that wants the status turns this off and calls [`post_checkout`]
+    pub hook: bool,
 }
 
 impl Default for Options {
@@ -98,6 +109,10 @@ impl Default for Options {
             share: DEFAULT_SHARE.iter().map(ToString::to_string).collect(),
             warm_interval: std::time::Duration::from_secs(3600),
             force: 0,
+            reset_branch: false,
+            git_args: Vec::new(),
+            quiet: true,
+            hook: true,
         }
     }
 }
@@ -208,13 +223,7 @@ pub const REPO_ENV: &[&str] = &[
  * When git cannot start, or exits with an error that holds its stderr
  **/
 pub fn git(dir: &Path, args: &[&str]) -> io::Result<String> {
-    let out = git_command().arg("-C").arg(dir).args(args).output()?;
-    if !out.status.success() {
-        return Err(err(format!(
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
+    let out = git_output(dir, args)?;
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
@@ -224,6 +233,56 @@ fn git_command() -> Command {
         cmd.env_remove(var);
     }
     cmd
+}
+
+fn git_output(dir: &Path, args: &[&str]) -> io::Result<std::process::Output> {
+    let out = git_command().arg("-C").arg(dir).args(args).output()?;
+    if !out.status.success() {
+        return Err(err(format!(
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(out)
+}
+
+fn report(out: &std::process::Output, opts: &Options) {
+    if !opts.quiet {
+        let _ = io::stderr().write_all(&out.stderr);
+        let _ = io::stdout().write_all(&out.stdout);
+    }
+}
+
+/// Runs the `post-checkout` hook in `wt` with the arguments `git worktree add` gives it after a
+/// checkout, and returns the hook's exit status: 0 with no hook, and 0 on a git before 2.36, which
+/// has no `git hook run` and says so on stderr. The hook comes from the hooks folder of `repo`, the
+/// checkout the add runs in, and writes to stderr
+pub fn post_checkout(repo: &Path, wt: &Path) -> i32 {
+    let Ok(head) = git(wt, &["rev-parse", "HEAD"]) else {
+        return 1;
+    };
+    let null = "0".repeat(head.len());
+    let mut cmd = git_command();
+    let hooks = ["rev-parse", "--path-format=absolute", "--git-path", "hooks"];
+    if let Ok(dir) = git(repo, &hooks)
+        && git(wt, &hooks).ok().as_ref() != Some(&dir)
+    {
+        cmd.arg("-c").arg(format!("core.hooksPath={dir}"));
+    }
+    let status = cmd
+        .arg("-C")
+        .arg(wt)
+        .args(["hook", "run", "--ignore-missing", "post-checkout", "--"])
+        .args([&null, &head, "1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .status();
+    let code = status.ok().and_then(|s| s.code()).unwrap_or(1);
+    let has_hook = |cmds: String| cmds.lines().any(|cmd| cmd == "hook");
+    if code != 0 && !git(wt, &["--list-cmds=main"]).is_ok_and(has_hook) {
+        return 0;
+    }
+    code
 }
 
 /// Whether a file in `src_dir` clones into `dst_dir`: both on one volume that supports it.
@@ -925,32 +984,81 @@ pub fn is_unsupported(e: &io::Error) -> bool {
     matches!(e.get_ref(), Some(inner) if inner.is::<Unsupported>())
 }
 
-/// Whether `e` is [`Occupied`] or [`Foreign`], a path git-cow leaves alone. A plain
-/// `git worktree add` must not run instead, since the path needs the user first
-pub fn is_refused(e: &io::Error) -> bool {
-    e.get_ref()
-        .is_some_and(|inner| inner.is::<Occupied>() || inner.is::<Foreign>())
+/// The error inside the `io::Error` when git could not make or move the branch of an add, with what
+/// git wrote to stderr. The branch stays as git left it, since it may be another add's, and a plain
+/// `git worktree add` would fail on it too
+#[derive(Debug)]
+pub struct BranchFailed(pub String);
+
+impl std::fmt::Display for BranchFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "git worktree add: {}", self.0.trim())
+    }
 }
 
-// The branch git worktree add creates if none has its name yet, so a failed add may delete it:
-// `-b`, or without a commit-ish one named after the path
-fn new_branch_name(
-    repo: &Path,
-    wt: &Path,
-    new_branch: Option<&str>,
-    commitish: Option<&str>,
-) -> Option<String> {
-    let b = match (new_branch, commitish) {
-        (Some(b), _) => b.to_string(),
-        (None, None) => wt.file_name()?.to_string_lossy().into_owned(),
-        _ => return None,
-    };
-    git(
-        repo,
-        &["rev-parse", "--verify", "-q", &format!("refs/heads/{b}")],
-    )
-    .is_err()
-    .then_some(b)
+impl std::error::Error for BranchFailed {}
+
+/// Whether `e` is [`Occupied`] or [`Foreign`], a path git-cow leaves alone, or [`BranchFailed`]. A
+/// plain `git worktree add` must not run instead, since the path or branch needs the user first
+pub fn is_refused(e: &io::Error) -> bool {
+    e.get_ref()
+        .is_some_and(|i| i.is::<Occupied>() || i.is::<Foreign>() || i.is::<BranchFailed>())
+}
+
+/// The branch a `git worktree add` creates or, with [`Options::reset_branch`], moves, noted before
+/// the add. git changes the branch before it checks the path, so a failed add calls
+/// [`BranchBefore::restore`]. One that exits with 255 does not: git could not create or move the
+/// branch, so a branch of that name is another add's
+#[derive(Debug)]
+pub struct BranchBefore {
+    name: String,
+    was: Option<String>,
+}
+
+impl BranchBefore {
+    /// The branch an add with these arguments changes: `new_branch`, or without a commit-ish and
+    /// `--detach` one named after `wt`. None for a branch that exists and stays where it is
+    pub fn of(
+        repo: &Path,
+        wt: &Path,
+        new_branch: Option<&str>,
+        commitish: Option<&str>,
+        opts: &Options,
+    ) -> Option<BranchBefore> {
+        let detach = ["-d", "--detach", "--no-detach"];
+        let last = opts.git_args.iter().rfind(|a| detach.contains(&a.as_str()));
+        let detached = last.is_some_and(|a| a != "--no-detach");
+        let name = match (new_branch, commitish) {
+            (Some(b), _) => b.to_string(),
+            (None, None) if !detached => wt.file_name()?.to_string_lossy().into_owned(),
+            _ => return None,
+        };
+        let name = git(repo, &["check-ref-format", "--branch", &name]).ok()?;
+        let was = git(
+            repo,
+            &["rev-parse", "--verify", "-q", &format!("refs/heads/{name}")],
+        )
+        .ok();
+        if was.is_some() && !(opts.reset_branch && new_branch.is_some()) {
+            return None;
+        }
+        Some(BranchBefore { name, was })
+    }
+
+    /// Delete the branch the add created, or move a reset branch back to where it was. A branch
+    /// some worktree has checked out stays as it is: the add made its worktree after all, and only
+    /// its hook failed
+    pub fn restore(&self, repo: &Path) {
+        let head = format!("refs/heads/{}", self.name);
+        let Some(oid) = &self.was else {
+            let _ = git(repo, &["branch", "-D", &self.name]);
+            return;
+        };
+        let used = git(repo, &["for-each-ref", "--format=%(worktreepath)", &head]);
+        if used.is_ok_and(|path| path.is_empty()) {
+            let _ = git(repo, &["update-ref", &head, oid]);
+        }
+    }
 }
 
 // Something git worktree add refuses: anything but a missing path or an empty directory
@@ -963,7 +1071,7 @@ fn occupied(wt: &Path) -> bool {
 }
 
 // Fill `wt`, already a worktree with no files, from the template
-fn populate(template: &Path, wt: &Path) -> io::Result<()> {
+fn populate(template: &Path, wt: &Path) -> io::Result<std::process::Output> {
     for entry in fs::read_dir(template)? {
         let entry = entry?;
         if entry.file_name() == ".git" {
@@ -981,8 +1089,7 @@ fn populate(template: &Path, wt: &Path) -> io::Result<()> {
         Path::new(&wt_git).join("index"),
     )?;
     let _ = git(wt, &["update-index", "-q", "--refresh"]);
-    git(wt, &["reset", "--hard", "-q"])?;
-    Ok(())
+    git_output(wt, &["reset", "--hard"])
 }
 
 /**
@@ -1074,48 +1181,74 @@ pub fn add_with(
         let _ = stamp(template);
     }
 
-    // Only a branch this call creates may be removed on failure, never one that was there before
-    let ours = new_branch_name(repo, wt, new_branch, commitish);
+    // Only a branch this call creates or moves is put back on failure
+    let before = BranchBefore::of(repo, wt, new_branch, commitish, opts);
     // --no-checkout creates the gitdir entry and the `.git` file, so git state stays per worktree.
-    // Until it succeeds `wt` is not ours, so a failure here only drops the branch git made first
+    // Until it succeeds `wt` is not ours, so a failure here only puts the branch back
     let wt_s = wt.to_string_lossy();
-    let mut args = vec!["worktree", "add", "--no-checkout"];
-    args.extend(std::iter::repeat_n("--force", opts.force.into()));
-    if let Some(b) = new_branch {
-        args.extend(["-b", b]);
-    }
+    let mut args = add_args(opts, new_branch);
+    args.push("--no-checkout");
     args.push(&wt_s);
     args.extend(commitish);
     let was_dir = wt.is_dir();
-    if let Err(e) = git(repo, &args) {
-        if let Some(b) = &ours {
-            let _ = git(repo, &["branch", "-D", b.as_str()]);
+    let added = run_add(repo, &args, before.as_ref())?;
+    let reset = match populate(template, wt) {
+        Ok(out) => out,
+        Err(e) => {
+            let _ = git(repo, &["worktree", "remove", "-f", "-f", &wt_s]);
+            let _ = fs::remove_dir_all(wt);
+            if was_dir {
+                let _ = fs::create_dir(wt);
+            }
+            if let Some(b) = &before {
+                b.restore(repo);
+            }
+            return Err(e);
         }
-        return Err(e);
+    };
+    report(&added, opts);
+    report(&reset, opts);
+    if opts.hook {
+        post_checkout(repo, wt);
     }
-    let res = populate(template, wt);
-    if res.is_err() {
-        let _ = git(
-            repo,
-            &["worktree", "remove", "--force", &wt.to_string_lossy()],
-        );
-        let _ = fs::remove_dir_all(wt);
-        if was_dir {
-            let _ = fs::create_dir(wt);
-        }
-        if let Some(b) = &ours {
-            let _ = git(repo, &["branch", "-D", b.as_str()]);
-        }
+    Ok(())
+}
+
+fn run_add(
+    repo: &Path,
+    args: &[&str],
+    before: Option<&BranchBefore>,
+) -> io::Result<std::process::Output> {
+    let out = git_command().arg("-C").arg(repo).args(args).output()?;
+    if out.status.success() {
+        return Ok(out);
     }
-    res
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    if out.status.code() == Some(255) {
+        return Err(io::Error::other(BranchFailed(said)));
+    }
+    if let Some(b) = before {
+        b.restore(repo);
+    }
+    Err(err(format!("git worktree add: {}", said.trim())))
+}
+
+fn add_args<'a>(opts: &'a Options, new_branch: Option<&'a str>) -> Vec<&'a str> {
+    let mut args = vec!["worktree", "add"];
+    args.extend(std::iter::repeat_n("--force", opts.force.into()));
+    args.extend(opts.git_args.iter().map(String::as_str));
+    if let Some(b) = new_branch {
+        args.extend([if opts.reset_branch { "-B" } else { "-b" }, b]);
+    }
+    args
 }
 
 /**
  * Create `wt` as a detached worktree at `commitish`, cloned from the checkout `repo` is in, with
  * that checkout's gitignored directories as [`Options::share`] allows. It makes and reads no
- * template, so [`Options::warm_interval`] and [`Options::force`] do nothing here. Like
- * [`add_with`], refuses a `wt` that exists and is not empty, and on error removes only the
- * worktree this call created
+ * template, so [`Options::warm_interval`], [`Options::force`], [`Options::git_args`],
+ * [`Options::reset_branch`] and [`Options::quiet`] do nothing here. Like [`add_with`], refuses
+ * a `wt` that exists and is not empty, and on error removes only the worktree this call created
  *
  * # Errors
  *
@@ -1161,6 +1294,9 @@ pub fn add_from_checkout(
             let rest: Vec<String> = dirs.into_iter().filter(|d| !kept.contains(d)).collect();
             // as in add_with, a worktree with no build output is still the worktree asked for
             let _ = warm_dirs(&top, wt, &rest);
+            if opts.hook {
+                post_checkout(&top, wt);
+            }
             Ok(())
         }
         Err(e) => {
@@ -1192,11 +1328,13 @@ pub enum Added {
 
 /**
  * [`add_with`], or `git worktree add` with the same `wt`, `new_branch` and `commitish` when
- * cloning fails. A path [`is_refused`] is returned with no plain add
+ * cloning fails. An error that [`is_refused`] is returned with no plain add. git runs the
+ * `post-checkout` hook of a plain add itself, whatever [`Options::hook`] says, and a hook that
+ * fails there still gives [`Added::Plain`]
  *
  * # Errors
  *
- * When the path [`is_refused`], or the plain `git worktree add` fails too
+ * When the add [`is_refused`], or the plain `git worktree add` fails too
  **/
 pub fn add_or_plain(
     repo: &Path,
@@ -1224,20 +1362,14 @@ pub fn add_or_plain(
     }
 
     let wt_s = wt.to_string_lossy();
-    let mut args = vec!["worktree", "add"];
-    args.extend(std::iter::repeat_n("--force", opts.force.into()));
-    if let Some(b) = new_branch {
-        args.extend(["-b", b]);
-    }
+    let mut args = add_args(opts, new_branch);
     args.push(&wt_s);
     args.extend(commitish);
-    let ours = new_branch_name(repo, wt, new_branch, commitish);
-    if let Err(e) = git(repo, &args) {
-        // git creates the branch before it checks the path
-        if let Some(b) = &ours {
-            let _ = git(repo, &["branch", "-D", b.as_str()]);
-        }
-        return Err(err(format!("{e}, after cloning failed: {why}")));
+    let before = BranchBefore::of(repo, wt, new_branch, commitish, opts);
+    match run_add(repo, &args, before.as_ref()) {
+        Ok(out) => report(&out, opts),
+        Err(_) if wt.join(".git").exists() => {}
+        Err(e) => return Err(err(format!("{e}, after cloning failed: {why}"))),
     }
     Ok(Added::Plain(why))
 }

@@ -1,10 +1,7 @@
 //! The `git cow` command line
-#![expect(
-    clippy::print_stdout,
-    clippy::print_stderr,
-    reason = "a CLI talks on stdout and stderr"
-)]
+#![expect(clippy::print_stderr, reason = "a CLI talks on stderr")]
 
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -64,6 +61,10 @@ fn main() -> ExitCode {
     }
 }
 
+pub(crate) fn say(line: &str) {
+    let _ = writeln!(io::stdout(), "{line}");
+}
+
 fn usage() -> ExitCode {
     eprintln!("{USAGE}");
     ExitCode::from(2)
@@ -90,7 +91,7 @@ fn share(args: &[String]) -> std::io::Result<()> {
         git_cow::git(&repo, &["config", scope, "--add", "cow.share", d])?;
     }
     for d in git_cow::Options::from_repo(&repo).share {
-        println!("{d}");
+        say(&d);
     }
     Ok(())
 }
@@ -181,7 +182,7 @@ fn add(args: &[String]) -> ExitCode {
                 ..git_cow::Options::from_repo(&repo)
             },
         )?;
-        println!("{}", wt.display());
+        say(&wt.display().to_string());
         Ok(())
     });
     match res {
@@ -279,7 +280,7 @@ fn list() -> std::io::Result<()> {
     let repo = std::env::current_dir()?;
     for (path, branch) in worktrees(&repo)? {
         if !is_extra_checkout(&repo, &path) {
-            println!("{}\t{branch}", path.display());
+            say(&format!("{}\t{branch}", path.display()));
         }
     }
     Ok(())

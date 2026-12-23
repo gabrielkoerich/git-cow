@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use git_cow::cleanup::{self, Action, Done, Item, Keep, Options, State};
 
-use crate::other;
+use crate::{other, say};
 
 // One tab separated line: what happens, how far the work landed, the branch, the worktree path
 fn line(item: &Item) -> String {
@@ -49,10 +49,10 @@ fn confirm(mode: &Mode) -> io::Result<bool> {
         return Ok(true);
     }
     if !io::stdin().is_terminal() {
-        println!("pass --yes to remove them");
+        say("pass --yes to remove them");
         return Ok(false);
     }
-    print!("remove them? [y/N] ");
+    write!(io::stdout(), "remove them? [y/N] ")?;
     io::stdout().flush()?;
     let mut answer = String::new();
     io::stdin().lock().read_line(&mut answer)?;
@@ -104,7 +104,7 @@ pub(crate) fn cleanup(args: &[String]) -> io::Result<()> {
     warn_without_squash_check();
     let plan = cleanup::plan(&std::env::current_dir()?, &opts)?;
     for item in plan.items() {
-        println!("{}", line(item));
+        say(&line(item));
     }
     let removals: Vec<&Item> = plan
         .items()
@@ -113,30 +113,30 @@ pub(crate) fn cleanup(args: &[String]) -> io::Result<()> {
         .collect();
     let base = format!("{} ({})", plan.base().name, short(&plan.base().oid));
     if removals.is_empty() {
-        println!("nothing to clean up against {base}");
+        say(&format!("nothing to clean up against {base}"));
         return Ok(());
     }
     let worktrees = removals.iter().filter(|i| i.path().is_some()).count();
     let branches = removals.iter().filter(|i| i.deletes_branch()).count();
-    println!(
+    say(&format!(
         "{} to remove, already merged or squashed into {base}",
         counts(worktrees, branches)
-    );
+    ));
     if !confirm(&mode)? {
         return Ok(());
     }
     let mut failed = 0;
     for done in cleanup::execute(&plan) {
         match done {
-            Done::Removed(path) => println!("removed {}", path.display()),
+            Done::Removed(path) => say(&format!("removed {}", path.display())),
             Done::Deleted {
                 branch,
                 oid,
                 backup,
-            } => println!(
+            } => say(&format!(
                 "deleted {branch} (was {}, git branch {branch} {backup} restores it)",
                 short(&oid)
-            ),
+            )),
             Done::Failed { what, why } => {
                 eprintln!("git-cow: kept {what}: {why}");
                 failed += 1;
@@ -210,14 +210,14 @@ pub(crate) fn tree(args: &[String]) -> io::Result<()> {
             .count();
         let n = worktrees.len();
         let noun = if n == 1 { "worktree" } else { "worktrees" };
-        println!(
+        say(&format!(
             "{}  ({n} {noun}, {landed} merged or squashed)",
             repo.display()
-        );
+        ));
         for wt in worktrees {
             let label = wt.state.map_or("?", State::label);
             let branch = wt.branch.as_deref().unwrap_or("(detached)");
-            println!("  {label}\t{branch}\t{}", wt.path.display());
+            say(&format!("  {label}\t{branch}\t{}", wt.path.display()));
         }
     }
     Ok(())

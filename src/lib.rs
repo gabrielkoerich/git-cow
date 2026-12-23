@@ -208,11 +208,7 @@ pub const REPO_ENV: &[&str] = &[
  * When git cannot start, or exits with an error that holds its stderr
  **/
 pub fn git(dir: &Path, args: &[&str]) -> io::Result<String> {
-    let mut cmd = Command::new("git");
-    for var in REPO_ENV {
-        cmd.env_remove(var);
-    }
-    let out = cmd.arg("-C").arg(dir).args(args).output()?;
+    let out = git_command().arg("-C").arg(dir).args(args).output()?;
     if !out.status.success() {
         return Err(err(format!(
             "git {args:?}: {}",
@@ -220,6 +216,14 @@ pub fn git(dir: &Path, args: &[&str]) -> io::Result<String> {
         )));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn git_command() -> Command {
+    let mut cmd = Command::new("git");
+    for var in REPO_ENV {
+        cmd.env_remove(var);
+    }
+    cmd
 }
 
 /// Whether a file in `src_dir` clones into `dst_dir`: both on one volume that supports it.

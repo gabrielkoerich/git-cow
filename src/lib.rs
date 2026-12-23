@@ -593,8 +593,11 @@ fn nested_repository(dir: &Path) -> Option<PathBuf> {
 // Create the template checkout, or move it to `start`
 fn refresh_template(repo: &Path, template: &Path, start: &str) -> io::Result<()> {
     remove_any(&beside(template, "trash"));
-    let no_hooks = "core.hooksPath=/dev/null";
-    let checkout = ["-c", no_hooks, "checkout", "--detach", "--force", start];
+    let no_folder = "core.hooksPath=/dev/null";
+    let no_config = "hook.post-checkout.enabled=false";
+    let checkout = [
+        "-c", no_folder, "-c", no_config, "checkout", "--detach", "--force", start,
+    ];
     if template.join(".git").exists() && git(template, &checkout).is_ok() {
         return Ok(());
     }
@@ -607,7 +610,9 @@ fn refresh_template(repo: &Path, template: &Path, start: &str) -> io::Result<()>
         repo,
         &[
             "-c",
-            no_hooks,
+            no_folder,
+            "-c",
+            no_config,
             "worktree",
             "add",
             "-f",

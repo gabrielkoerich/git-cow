@@ -503,6 +503,17 @@ fn add_runs_the_post_checkout_hook_as_git_does() {
     let folders = std::fs::read_to_string(&log).unwrap();
     assert_eq!(folders.lines().count(), 2, "{folders}");
 
+    let config_log = scratch.path().join("config-hook.log");
+    let command = format!("pwd >> '{}'; true", s(&config_log));
+    sh(p, &["config", "hook.logged.event", "post-checkout"]);
+    sh(p, &["config", "hook.logged.command", &command]);
+    let third = scratch.path().join("wts/third");
+    ok(&cow(p, &["add", "-b", "third", s(&third)]));
+    let folders = std::fs::read_to_string(&config_log).unwrap_or_default();
+    assert!(!folders.contains(".git-cow"), "{folders}");
+    sh(p, &["config", "--remove-section", "hook.logged"]);
+    std::fs::remove_file(&log).unwrap();
+
     let bare = scratch.path().join("bare.git");
     sh(p, &["clone", "-q", "--bare", ".", s(&bare)]);
     post_checkout_hook(&bare.join("hooks"), &body);
@@ -510,7 +521,7 @@ fn add_runs_the_post_checkout_hook_as_git_does() {
     ok(&cow(&bare, &["add", "-b", "from-bare", s(&from_bare)]));
     ran(&from_bare);
     let folders = std::fs::read_to_string(&log).unwrap();
-    assert_eq!(folders.lines().count(), 3, "{folders}");
+    assert_eq!(folders.lines().count(), 1, "{folders}");
     if supported(scratch.path()) {
         let detached = scratch.path().join("detached");
         let opts = git_cow::Options::default();

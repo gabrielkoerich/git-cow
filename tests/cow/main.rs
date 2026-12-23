@@ -5,6 +5,7 @@ mod fallback;
 mod from_checkout;
 mod library;
 mod links;
+mod parity;
 mod support;
 mod sweep;
 mod template;

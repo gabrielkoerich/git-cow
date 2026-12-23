@@ -18,7 +18,7 @@ Call the `git cow` command only. Run it from a checkout of the repository. Never
 Do this before any other command. If `git cow` already runs, skip the install.
 
 ```bash
-git cow --help
+command -v git-cow
 ```
 
 git-cow needs Rust 1.89 or newer. `cargo install git-cow` builds the `git-cow` binary into `~/.cargo/bin`.
@@ -37,7 +37,6 @@ Check that the command works:
 
 ```bash
 command -v git-cow
-git cow --help
 ```
 
 If `cargo` is missing, or the install fails, stop and tell the user. Do not create the worktree another way.
@@ -81,19 +80,19 @@ git cow list
 git cow add -b feat/login
 ```
 
-You can also pass a user-approved path on ReFS explicitly instead of changing `cow.root`. Use the path printed by `git cow add`, or confirm it with `git cow list`; do not guess the path. NTFS and cross-volume template-to-worktree adds use the ordinary Git fallback described above.
+You can also pass a user-approved path on ReFS explicitly instead of changing `cow.root`. Confirm the path with `git cow list`; do not guess the path. NTFS and cross-volume template-to-worktree adds use the ordinary Git fallback described above.
 
 ## Create
 
 A branch can be checked out in one worktree. List first. Reuse a row that already has the branch, whichever directory it is in:
 
 ```bash
-git cow list
+git cow list --porcelain
 ```
 
-Each line is `<path><tab><branch>`.
+This is the output of `git worktree list --porcelain`: a `worktree <path>` line and a `branch refs/heads/<name>` line for each worktree. A path with `/.git-cow/` in it is an extra checkout, not a worktree to use.
 
-Start a new branch at the current `HEAD`. Pass the path from above. The command prints the worktree path. `cd` there.
+Start a new branch at the current `HEAD`. Pass the path from above. The command prints what `git worktree add` prints, and not the path. `cd` to the path you passed.
 
 ```bash
 git cow add -b "$branch" "$path"
@@ -114,7 +113,7 @@ git cow add "$path" "$branch"
 
 Pass a path outside the configured worktree root only when the user named one, or when the branch is already under `<project>/.claude/worktrees`. If the path exists, stop and tell the user. Do not add a numeric suffix.
 
-`add` handles `-b` and `-f`. Any other flag skips the clone. `-f` is `git worktree add --force`, and it also deletes a folder of files at the extra checkout path. Never pass `-f` unless the user asked for it. If `git cow add` refuses the extra checkout path, stop and tell the user, with the error.
+`add` takes the options of `git worktree add`. `--orphan` and `--no-checkout` skip the clone. `-f` is `git worktree add --force`, and it also deletes a folder of files at the extra checkout path. Never pass `-f` unless the user asked for it. If `git cow add` refuses the extra checkout path, stop and tell the user, with the error.
 
 ## Remove
 
@@ -124,7 +123,9 @@ Go to the main checkout first. Use the path from `git cow list`. Give that workt
 git cow remove --warm "$path"
 ```
 
-This deletes the branch when it is merged. It keeps an unmerged branch and prints `kept branch`. Use `--force` only after the user agrees to discard uncommitted changes in that worktree.
+This keeps the branch, as `git worktree remove` does. `git branch -d "$branch"` deletes it when it is merged. Use `--force` only after the user agrees to discard uncommitted changes in that worktree.
+
+`git cow lock`, `unlock`, `move`, `prune` and `repair` run `git worktree` with the same arguments.
 
 Leave a worktree under `<project>/.claude/worktrees` in place, unless the user asked to remove that one. Claude Code removes its own through the WorktreeRemove hook.
 
@@ -138,7 +139,7 @@ git-cow keeps one extra checkout next to each directory of worktrees, at `<paren
 
 For the default directory, that is `~/.worktrees/<project>/.git-cow/<project>`. For Claude Code, that is `<project>/.claude/worktrees/.git-cow/<project>`.
 
-`git cow list` hides these. `git cow remove` refuses them, and refuses the main checkout. Leave them in place. The next `git cow add` in that directory depends on its extra checkout.
+`git cow list` shows these. `git cow remove` and `git cow move` refuse them, and `remove` refuses the main checkout. Leave them in place. The next `git cow add` in that directory depends on its extra checkout.
 
 ## What gets shared
 

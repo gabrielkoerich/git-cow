@@ -1,15 +1,15 @@
 ---
-name: git-worktrees
+name: git-cow
 description: >
-  The git-worktrees skill. Create, list, warm, and remove worktrees with the
-  git cow command. On a supported volume, copy-on-write lets worktrees share
-  files and use less disk space. The default root is ~/.worktrees/.
-  A worktree Claude Code already created under <project>/.claude/worktrees
-  uses the same commands. Never call the git worktree command yourself.
-  Use when the user wants a worktree or runs /git-worktrees.
+  Git worktrees, made with the git cow command in place of git worktree. Use
+  for any worktree task: create, add, list, move, lock, warm, clean up or
+  remove a worktree, or work on a branch in a separate checkout. Also for the
+  worktrees Claude Code keeps under <project>/.claude/worktrees, and for
+  /git-cow. Each worktree is a copy-on-write clone that starts with the build
+  output. Never call the git worktree command yourself.
 ---
 
-# git-worktrees
+# git-cow
 
 Call the `git cow` command only. Run it from a checkout of the repository. Never run the `git worktree` command.
 

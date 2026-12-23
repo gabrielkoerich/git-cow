@@ -60,6 +60,23 @@ git() {
 
 Programs that start git themselves still get plain git. `command git worktree` skips the function once.
 
+### In Claude Code
+
+Claude Code's Bash tool uses the function above. The worktrees it creates itself, as with `claude --worktree`, need these hooks in `~/.claude/settings.json`, and `jq`:
+
+```json
+{
+  "hooks": {
+    "WorktreeCreate": [{ "hooks": [{ "type": "command",
+      "command": "cd \"$CLAUDE_PROJECT_DIR\" && n=$(jq -r .name) && git cow add -b \"worktree-$n\" \".claude/worktrees/$n\" >&2 && echo \"$PWD/.claude/worktrees/$n\"" }] }],
+    "WorktreeRemove": [{ "hooks": [{ "type": "command",
+      "command": "cd \"$CLAUDE_PROJECT_DIR\" && git cow remove \"$(jq -r .worktree_path)\"" }] }]
+  }
+}
+```
+
+A worktree with changes stays, and so does the branch of a removed one. Delete the `worktree-<name>` branch before you use the name again.
+
 ## How it works
 
 1. git-cow keeps one extra checkout per repository, at `origin/HEAD`. It is a git worktree of your repository, so it uses your `.git` and the history is not stored twice. git-cow makes it by cloning your checkout and removing your edits and untracked files, so it takes disk only for the files that differ from `origin/HEAD`.

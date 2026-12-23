@@ -41,17 +41,24 @@ These are normal git worktrees, so every `git worktree` command works on them to
 
 ### In place of `git worktree`
 
-Git ignores an alias named `worktree`. This shell function, for zsh and bash, sends `git worktree` to `git cow`, also after `-C <dir>` and `-c <key>=<value>`:
+Git ignores an alias named `worktree`, so use a shell function. This one works in zsh, bash, ksh and dash. Add it to `~/.zshenv` for zsh, or `~/.bashrc` for bash:
 
-```bash
+```sh
 git() {
-  local pre=()
-  while [ $# -ge 2 ] && { [ "$1" = -C ] || [ "$1" = -c ]; }; do pre+=("$1" "$2"); shift 2; done
-  if [ "$1" = worktree ]; then shift; command git "${pre[@]}" cow "$@"; else command git "${pre[@]}" "$@"; fi
+  if ! command -v git-cow >/dev/null; then
+    command git "$@"
+  elif [ "${1-}" = worktree ]; then
+    shift
+    command git cow "$@"
+  elif [ "${1-}" = -C ] && [ "${3-}" = worktree ]; then
+    (dir=$2 && shift 3 && command git -C "$dir" cow "$@")
+  else
+    command git "$@"
+  fi
 }
 ```
 
-Scripts and tools that run `git worktree` themselves do not see the function, and get plain git.
+Programs that start git themselves still get plain git. `command git worktree` skips the function once.
 
 ## How it works
 

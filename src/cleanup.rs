@@ -11,7 +11,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::{REPO_ENV, config_path};
+use crate::{config_path, git_command};
 
 // Ahead of every git call here: no fsmonitor or gpg program from a repository's own config, and
 // no index refresh written back. `git status` can still run a clean filter, so only cleanup does
@@ -51,10 +51,7 @@ fn err(msg: String) -> io::Error {
 }
 
 fn git_cmd(dir: &Path) -> Command {
-    let mut cmd = Command::new("git");
-    for var in REPO_ENV {
-        cmd.env_remove(var);
-    }
+    let mut cmd = git_command();
     // a partial clone would fetch a missing blob, through ssh or a credential helper
     cmd.env("GIT_NO_LAZY_FETCH", "1");
     cmd.arg("-C").arg(dir).args(QUIET);

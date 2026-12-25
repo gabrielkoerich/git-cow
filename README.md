@@ -7,7 +7,7 @@ Git worktrees that share their build output. git-cow keeps one extra checkout of
 ```bash
 git cow add -b feat/login                 # ~/.worktrees/<repo>/login
 git cow add -b feat/login ../login        # any path, like git worktree add
-git cow list                              # your worktrees, without the extra checkout
+git cow list                              # what git worktree list prints
 git cow remove --warm ~/.worktrees/<repo>/login   # after a merge: give its build output to the extra checkout, then remove it
 ```
 
@@ -29,15 +29,53 @@ For a different name, add an alias: `git config --global alias.wt '!git-cow'` ma
 
 | Command | What it does |
 |---|---|
-| `git cow add [-f] [-b <branch>] [<path>] [<commit-ish>]` | Creates a worktree. Same arguments as `git worktree add`, and the path is optional. `-f` is `git worktree add --force`, and also replaces an extra checkout path that holds files outside git |
-| `git cow list` | Lists your worktrees and their branches |
-| `git cow remove [--warm] [--force] <worktree>` | Removes a worktree and deletes its branch if merged. `--warm` first gives its build output to the extra checkout, `--force` removes it with uncommitted changes. It never removes the extra checkout or your main checkout. Also `rm` |
+| `git cow add [<options>] [<path>] [<commit-ish>]` | Creates a worktree. It takes the options of `git worktree add` and prints what it prints, and the path is optional with `-b` or `-B`. `-f` also replaces an extra checkout path that holds files outside git. `--orphan` and `--no-checkout` make a plain worktree, with no clone |
+| `git cow list`, `lock`, `unlock`, `move`, `prune`, `repair` | Run `git worktree` with the same arguments. `list` also shows the extra checkout, and `move` never moves it |
+| `git cow remove [--warm] [--delete-branch] [-f] <worktree>` | `git worktree remove`, so the branch stays. `--warm` first gives the worktree's build output to the extra checkout. `--delete-branch` also deletes the branch if `git branch -d` finds it merged. It never removes the extra checkout or your main checkout. Also `rm` |
 | `git cow warm <worktree>` | Gives a worktree's build output to the extra checkout, and keeps the worktree |
 | `git cow cleanup [-n] [--yes] [--force] [<branch>]` | Removes worktrees and deletes local branches whose work is in `<branch>`, merged or squash-merged. The default is `origin/HEAD`, then `origin/main`, `origin/master`, `main` or `master`, and the plan names the branch it resolved to. It shows the plan first and asks, `-n` only shows it, `--yes` skips the question. A worktree with changes, also edits hidden by assume-unchanged or skip-worktree, stays unless `--force`, and so does one whose folder is missing. A locked worktree always stays, and so do one with submodules or another repository inside it, its own refs or a rebase, merge or bisect in progress, Claude Code's worktrees, the main checkout, the extra checkouts, the base branch, a branch a rebase works on and the worktree you run it from. Unmerged branches, also those whose upstream is gone, are listed and kept. It never deletes a branch on a remote. Every commit it lets go of stays under `refs/git-cow/deleted/<time>/`: each deleted branch, and each commit only a removed worktree's reflog held. `git gc` never prunes them, `git branch <name> refs/git-cow/deleted/<time>/branch/<name>` restores a branch, and `git for-each-ref refs/git-cow/deleted/` lists them all. A branch that makes the same change as one already squash-merged counts as squashed too. Ignored files in a removed worktree go with it. A branch counts as squash-merged when one base commit has its exact patch, replaying the branch onto that commit's parent gives the same tree, and no later commit reverts it. An undo hidden in other work goes unseen, and the work stays in the squash commit. Squash detection needs git 2.40 or later, older git keeps squash-merged branches and says so |
 | `git cow tree [<folder>]` | Lists the worktrees of every repository in a folder, up to four levels down, and whether their work is merged or squash-merged. It reads only commits and refs in each repository it finds, never a worktree's files, so no filter or hook a repository sets runs. `git cow cleanup -n` in a repository shows which worktrees have changes |
 | `git cow share [--global] [<dir>...]` | Lists the hidden folders that are shared, or adds one |
 
-These are normal git worktrees, so `git worktree list` and `git worktree remove` work too. `git worktree list` also shows the extra checkout. If you remove it by hand, the next `add` makes a new one.
+These are normal git worktrees, so every `git worktree` command works on them too. If you remove the extra checkout by hand, the next `add` makes a new one. To delete the branches of merged work, run `git cow cleanup`.
+
+### In place of `git worktree`
+
+Git ignores an alias named `worktree`, so use a shell function. This one works in zsh, bash, ksh and dash. Add it to `~/.zshenv` for zsh, or `~/.bashrc` for bash:
+
+```sh
+git() {
+  if ! command -v git-cow >/dev/null; then
+    command git "$@"
+  elif [ "${1-}" = worktree ]; then
+    shift
+    command git cow "$@"
+  elif [ "${1-}" = -C ] && [ "${3-}" = worktree ]; then
+    (dir=$2 && shift 3 && command git -C "$dir" cow "$@")
+  else
+    command git "$@"
+  fi
+}
+```
+
+Programs that start git themselves still get plain git. `command git worktree` skips the function once.
+
+### In Claude Code
+
+Claude Code's Bash tool uses the function above. The worktrees it creates itself, as with `claude --worktree`, need these hooks in `~/.claude/settings.json`, and `jq`:
+
+```json
+{
+  "hooks": {
+    "WorktreeCreate": [{ "hooks": [{ "type": "command",
+      "command": "cd \"$CLAUDE_PROJECT_DIR\" && n=$(jq -r .name) && git cow add -b \"worktree-$n\" \".claude/worktrees/$n\" >&2 && echo \"$PWD/.claude/worktrees/$n\"" }] }],
+    "WorktreeRemove": [{ "hooks": [{ "type": "command",
+      "command": "cd \"$CLAUDE_PROJECT_DIR\" && git cow remove \"$(jq -r .worktree_path)\"" }] }]
+  }
+}
+```
+
+A worktree with changes stays, and so does the branch of a removed one. Delete the `worktree-<name>` branch before you use the name again.
 
 ## How it works
 
@@ -90,7 +128,9 @@ git_cow::add_with(repo, checkout, "origin/main", worktree, Some("feat/x"), None,
 
 `add_with`, `warm_with`, `warm_if_due` and `remove_template` leave alone a path that is not an extra checkout git-cow made, and return an error holding a `Foreign` that names its kind. `Options::force` lets `add_with` replace only `Foreign::Files`, a file or a folder of untracked files. Its value is how many times `--force` goes to `git worktree add`.
 
-`git_cow::add_or_plain` takes the arguments of `add_with` and runs `git worktree add` with the same path, branch and commit when cloning fails. It returns `Added::Cloned`, or `Added::Plain` with the reason. `is_unsupported` on that reason tells an expected fallback, a volume that cannot clone or a repository with submodules, from a clone that failed and is worth a warning. A path `is_refused` returns the error with no plain worktree.
+`Options::git_args` holds more options for `git worktree add`, such as `--detach`, `--lock` or `--track`, and `Options::reset_branch` makes the new branch a `-B` one. `Options::quiet` is on by default. Turn it off and the add writes what `git worktree add` prints, "Preparing worktree" to stderr and "HEAD is now at" to stdout. `Options::hook` is off by default. Turn it on and `add_with` and `add_from_checkout` run the repository's `post-checkout` hook in the new worktree, as `git worktree add` does. A failing hook does not fail the add. A caller that wants the hook's exit status leaves `Options::hook` off and calls `git_cow::post_checkout(repo, worktree)`, as `git cow add` does to exit with it. After `Added::Plain` git has already run the hook, so do not call it then.
+
+`git_cow::add_or_plain` takes the arguments of `add_with` and runs `git worktree add` with the same path, branch, commit and options when cloning fails. It returns `Added::Cloned`, or `Added::Plain` with the reason. `is_unsupported` on that reason tells an expected fallback, a volume that cannot clone or a repository with submodules, from a clone that failed and is worth a warning. An error that `is_refused`, for a path git-cow leaves alone or a branch git could not make or move, is returned with no plain worktree.
 
 `git_cow::add_from_checkout(repo, worktree, "origin/main", &opts)` makes a detached worktree at a commit with no extra checkout. It clones the tracked files and the shared gitignored folders from the checkout `repo` is in, so only the worktree is left on disk and its build output is as new as that checkout's. It cleans the clone on every call, work an extra checkout does once, and that takes longer in a repository with gitignored folders inside tracked ones. It returns `Unsupported` for a volume that cannot clone, a repository with submodules and a bare repository, and it never falls back. Run `git worktree add --detach` yourself when you want a plain worktree.
 
@@ -142,10 +182,13 @@ bean (Python), then `uv sync`:
 - A big shared cache still takes time to clone: about 4 s for a 6.7 GB uv cache.
 - The extra checkout can be up to an hour behind your checkout, so a new worktree may rebuild a little more.
 - Tools that store absolute paths, such as virtualenvs, point at the extra checkout after a clone.
+- Tracked files are cloned as the extra checkout holds them. A checkout setting changed later, or given with `git -c`, such as `core.autocrlf`, does not reach files that are already there. Use `GIT_COW=0` for such an add.
 - A folder where every file is ignored is shared whole, hidden subfolders included, because git lists it as one entry.
 - An add fails, and leaves the path alone, when the extra checkout path is a repository, a main checkout, a worktree on a branch or in a rebase, merge or bisect, a worktree git-cow did not make, a folder that holds a checkout or files tracked by one, or the home folder or above it. `git cow add --force` replaces only a file or a folder of untracked files, and the error says so. For the rest, set `cow.base` to another path. git-cow knows a worktree at that path is its extra checkout by the `.<name>.lock` file every version keeps beside it, so it resets or rebuilds that one as before, edited or broken. A folder there with no `.git` needs `--force` even with the lock, since the lock outlives the extra checkout it marked.
-- When cloning fails, `git cow add` still makes the worktree with `git worktree add`. A volume that cannot clone and a repository with submodules fall back quietly. Any other clone error, such as a folder git-cow cannot write, prints a warning that the worktree is not a copy-on-write clone. Only a refused path stops the add.
-- A worktree path that exists and is not empty fails, as `git worktree add` refuses it too. When an add fails, git-cow deletes the `-b` branch it created, which plain git leaves behind.
+- When cloning fails, `git cow add` still makes the worktree with `git worktree add`. A volume that cannot clone and a repository with submodules fall back with a one-line note, which `-q` hides. Any other clone error, such as a folder git-cow cannot write, prints a warning that the worktree is not a copy-on-write clone. Only a refused path, or a branch git cannot make or move, stops the add.
+- A worktree path that exists and is not empty fails, as `git worktree add` refuses it too. When an add fails, git-cow deletes the `-b` branch, or the one it named after the path, and puts a `-B` branch back on its old commit. Plain git leaves both changed. When git fails on the branch itself, such as on an upstream it cannot write, git-cow leaves the branch as git did. An upstream that `--track` gave the `-B` branch stays.
+- A cloned add runs the `post-checkout` hook with `git hook run`, which needs git 2.36 or later. Older git skips the hook and prints that `hook` is not a git command. The hook sees `GIT_DIR` set, as under `git checkout`. `git worktree add` clears it. With a relative `core.hooksPath` the hook also sees that setting as an absolute path.
+- `warm` and `remove --warm` look for the extra checkout beside the worktree. After `git cow move` to another folder they find none, unless `cow.base` names one place for every worktree.
 
 ## Origin
 

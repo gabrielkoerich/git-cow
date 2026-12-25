@@ -119,7 +119,7 @@ git cow remove --warm "$wt"
 
 If it says `no extra checkout`, run it again without `--warm`.
 
-This keeps the branch, as `git worktree remove` does. `git branch -d "$branch"` deletes a merged branch, but refuses a squash-merged one. `git cow cleanup` below finds both. Use `--force` only after the user agrees to discard uncommitted changes in that worktree.
+This keeps the branch, as `git worktree remove` does. Add `--delete-branch` to delete a merged branch too. It keeps a squash-merged one. `git cow cleanup` below finds both. Use `--force` only after the user agrees to discard uncommitted changes in that worktree.
 
 `git cow lock`, `unlock`, `move`, `prune` and `repair` run `git worktree` with the same arguments.
 

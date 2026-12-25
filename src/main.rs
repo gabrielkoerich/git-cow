@@ -11,7 +11,7 @@ use git_cow::cleanup::is_extra_checkout;
 mod sweep;
 
 const USAGE: &str = "usage: git cow add [<git worktree add options>] [<path>] [<commit-ish>]
-       git cow remove [--warm] [-f] <worktree>   (or rm)
+       git cow remove [--warm] [--delete-branch] [-f] <worktree>   (or rm)
        git cow list | lock | unlock | move | prune | repair [<args>]
        git cow warm <worktree>
        git cow cleanup [-n] [--yes] [--force] [<branch>]
@@ -23,8 +23,9 @@ add     git worktree add, as a copy-on-write clone of the extra checkout. It tak
         worktree. Without <path> it goes to <root>/<repo>/<last part of the -b or -B branch name>,
         <root> being the cow.root setting (default ~/.worktrees). -f also replaces an extra
         checkout path that holds files outside git. Never a checkout
-remove  git worktree remove. --warm first gives its build output to the extra checkout. Never
-        removes the extra checkout or your main checkout
+remove  git worktree remove. --warm first gives its build output to the extra checkout.
+        --delete-branch then deletes its branch with git branch -d, which keeps an unmerged one.
+        Never removes the extra checkout or your main checkout
 list, lock, unlock, move, prune, repair
         run git worktree with the same arguments. move never moves the extra checkout
 warm    gives a worktree's gitignored directories to the extra checkout, run it after a merge
@@ -64,10 +65,11 @@ f,force force
 relative-paths relative-paths
 ";
 
-const REMOVE_OPTIONS: &str = "git cow remove [--warm] [-f] <worktree>
+const REMOVE_OPTIONS: &str = "git cow remove [--warm] [--delete-branch] [-f] <worktree>
 --
 f,force force
 warm warm
+delete-branch delete-branch
 ";
 
 fn main() -> ExitCode {
@@ -204,7 +206,6 @@ fn add(args: &[String]) -> ExitCode {
     };
     let mut opts = git_cow::Options {
         quiet: false,
-        hook: false,
         ..git_cow::Options::from_repo(&repo)
     };
     let mut created = None;
@@ -350,6 +351,19 @@ fn worktrees(repo: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(list)
 }
 
+fn branch_of(repo: &Path, wt: &Path) -> io::Result<Option<String>> {
+    let out = git_cow::git(repo, &["worktree", "list", "--porcelain"])?;
+    let mut here = false;
+    for line in out.lines() {
+        if let Some(p) = line.strip_prefix("worktree ") {
+            here = Path::new(p) == wt;
+        } else if here && let Some(b) = line.strip_prefix("branch refs/heads/") {
+            return Ok(Some(b.to_string()));
+        }
+    }
+    Ok(None)
+}
+
 fn real(path: &Path) -> PathBuf {
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     if let Ok(real) = std::fs::canonicalize(&path) {
@@ -405,15 +419,22 @@ fn remove(args: &[String]) -> io::Result<ExitCode> {
     let words = parsed(REMOVE_OPTIONS, args).unwrap_or_default();
     let split = words.iter().position(|w| w == "--").unwrap_or(words.len());
     let [path] = words.get(split + 1..).unwrap_or_default() else {
-        let rest: Vec<String> = args.iter().filter(|a| *a != "--warm").cloned().collect();
+        let rest: Vec<String> = args
+            .iter()
+            .filter(|a| *a != "--warm" && *a != "--delete-branch")
+            .cloned()
+            .collect();
         return Ok(forward("remove", &rest));
     };
     let mut warm_first = false;
+    let mut delete_branch = false;
     let mut pass = Vec::new();
     for w in &words[..split] {
         match w.as_str() {
             "--warm" => warm_first = true,
             "--no-warm" => warm_first = false,
+            "--delete-branch" => delete_branch = true,
+            "--no-delete-branch" => delete_branch = false,
             _ => pass.push(w.clone()),
         }
     }
@@ -427,8 +448,20 @@ fn remove(args: &[String]) -> io::Result<ExitCode> {
         }
         warm_into(&wt, &template_for(&repo, &wt)?, &repo)?;
     }
+    let branch = if delete_branch {
+        branch_of(&repo, &wt)?
+    } else {
+        None
+    };
     pass.push(wt.to_string_lossy().into_owned());
-    Ok(forward("remove", &pass))
+    let code = forward("remove", &pass);
+    if code == ExitCode::SUCCESS
+        && let Some(b) = branch
+        && let Err(e) = git_cow::git(&repo, &["branch", "-d", &b])
+    {
+        eprintln!("git-cow: kept branch {b}: {e}");
+    }
+    Ok(code)
 }
 
 fn warm_into(wt: &Path, template: &Path, repo: &Path) -> io::Result<()> {

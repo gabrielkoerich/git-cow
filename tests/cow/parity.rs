@@ -164,6 +164,36 @@ fn remove_keeps_the_branch_as_git_does() {
 }
 
 #[test]
+fn remove_delete_branch_deletes_only_a_merged_branch() {
+    let (_r, project, scratch) = setup();
+    let p = project.path();
+    let merged = scratch.path().join("merged");
+    let unmerged = scratch.path().join("unmerged");
+    plain_worktree(p, &merged, "feat/a");
+    plain_worktree(p, &unmerged, "feat/b");
+    commit_on(&unmerged, "b.txt");
+
+    let dirty = merged.join("notes.txt");
+    std::fs::write(&dirty, "keep\n").unwrap();
+    let out = cow(p, &["remove", "--delete-branch", s(&merged)]);
+    assert!(!out.status.success() && merged.exists());
+    assert!(
+        has_branch(p, "feat/a"),
+        "a failed remove deleted the branch"
+    );
+    std::fs::remove_file(&dirty).unwrap();
+
+    let out = cow(p, &["remove", "--delete-branch", s(&merged)]);
+    assert!(ok(&out).is_empty() && out.stderr.is_empty());
+    assert!(!merged.exists() && !has_branch(p, "feat/a"));
+
+    let out = cow(p, &["remove", "--delete-branch", s(&unmerged)]);
+    ok(&out);
+    assert!(text(&out.stderr).contains("kept branch feat/b"));
+    assert!(!unmerged.exists() && has_branch(p, "feat/b"));
+}
+
+#[test]
 fn remove_takes_a_locked_worktree_only_with_two_f() {
     let (_r, project, scratch) = setup();
     let p = project.path();
@@ -524,7 +554,10 @@ fn add_runs_the_post_checkout_hook_as_git_does() {
     assert_eq!(folders.lines().count(), 1, "{folders}");
     if supported(scratch.path()) {
         let detached = scratch.path().join("detached");
-        let opts = git_cow::Options::default();
+        let opts = git_cow::Options {
+            hook: true,
+            ..git_cow::Options::default()
+        };
         git_cow::add_from_checkout(p, &detached, "origin/main", &opts).unwrap();
         ran(&detached);
     }
@@ -548,7 +581,10 @@ fn a_failing_hook_sets_the_exit_status_and_keeps_the_worktree_and_branch() {
     assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
     assert!(cloned.join("a.txt").exists() && has_branch(p, "c1"));
     let tpl = scratch.path().join(".git-cow/p");
-    let opts = git_cow::Options::default();
+    let opts = git_cow::Options {
+        hook: true,
+        ..git_cow::Options::default()
+    };
     let lib = scratch.path().join("lib");
     git_cow::add_or_plain(p, &tpl, "origin/main", &lib, Some("lib"), None, &opts).unwrap();
     assert!(lib.join("a.txt").exists());
@@ -578,6 +614,30 @@ fn a_failing_hook_sets_the_exit_status_and_keeps_the_worktree_and_branch() {
     let gits = git(p, &["worktree", "add", "w3", "no-such-commit"]);
     assert_eq!(text(&refused.stderr), text(&gits.stderr));
     assert_eq!(refused.status.code(), gits.status.code());
+}
+
+#[test]
+fn library_adds_run_the_hook_only_when_asked() {
+    let (_r, project, scratch) = setup();
+    if !supported(scratch.path()) {
+        return;
+    }
+    let p = project.path();
+    post_checkout_hook(&p.join(".git/hooks"), "echo ran > hook-ran.txt");
+    let tpl = scratch.path().join(".git-cow/p");
+    let default = git_cow::Options::default();
+    let hooked = git_cow::Options {
+        hook: true,
+        ..git_cow::Options::default()
+    };
+    for (name, opts, runs) in [("off", &default, false), ("on", &hooked, true)] {
+        let with = scratch.path().join(format!("with-{name}"));
+        git_cow::add_with(p, &tpl, "origin/main", &with, Some(name), None, opts).unwrap();
+        assert_eq!(with.join("hook-ran.txt").exists(), runs, "add_with {name}");
+        let from = scratch.path().join(format!("from-{name}"));
+        git_cow::add_from_checkout(p, &from, "HEAD", opts).unwrap();
+        assert_eq!(from.join("hook-ran.txt").exists(), runs, "from {name}");
+    }
 }
 
 #[test]

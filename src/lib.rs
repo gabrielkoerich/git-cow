@@ -98,8 +98,8 @@ pub struct Options {
     /// Hide what `git worktree add` prints, "Preparing worktree" on stderr and "HEAD is now at" on
     /// stdout. On by default
     pub quiet: bool,
-    /// Run the `post-checkout` hook in the new worktree and ignore its exit status. On by default.
-    /// A caller that wants the status turns this off and calls [`post_checkout`]
+    /// Run the `post-checkout` hook in the new worktree and ignore its exit status. Off by
+    /// default. A caller that wants the status leaves this off and calls [`post_checkout`]
     pub hook: bool,
 }
 
@@ -112,7 +112,7 @@ impl Default for Options {
             reset_branch: false,
             git_args: Vec::new(),
             quiet: true,
-            hook: true,
+            hook: false,
         }
     }
 }

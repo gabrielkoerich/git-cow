@@ -901,7 +901,9 @@ pub fn is_occupied(e: &io::Error) -> bool {
 }
 
 /// The error inside the `io::Error` when git-cow cannot clone here at all: the volume has no
-/// clone support or the repository has submodules. Test for it with [`is_unsupported`]
+/// clone support, the repository has submodules, or on Windows the checkout holds a link the
+/// clone refuses to copy (a junction out of the cloned folder, a mounted volume, an unknown
+/// reparse point). Test for it with [`is_unsupported`]
 #[derive(Debug)]
 pub struct Unsupported(pub &'static str);
 

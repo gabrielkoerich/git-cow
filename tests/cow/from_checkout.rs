@@ -3,6 +3,8 @@
 use std::path::Path;
 use std::process::Command;
 
+#[cfg(windows)]
+use crate::support::dir_link;
 use crate::support::{
     allow_writes, clean, deny_writes, rev, setup, sh, supported, with_gitmodules,
 };
@@ -181,6 +183,33 @@ fn add_from_checkout_refuses_what_it_cannot_clone() {
 
     assert!(!wt.exists());
     assert_eq!(worktrees(p), 1);
+}
+
+// A junction out of the checkout is a refusal a caller falls back from, not a failed clone, and
+// the failed add leaves no worktree behind and the junction's target as it was
+#[cfg(windows)]
+#[test]
+fn add_from_checkout_refuses_a_junction_out_of_the_checkout_as_unsupported() {
+    let (_r, project, scratch) = setup();
+    let p = project.path();
+    let outside = scratch.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("keep"), "keep\n").unwrap();
+    std::fs::create_dir(p.join("src")).unwrap();
+    std::fs::write(p.join("src/main.txt"), "m\n").unwrap();
+    sh(p, &["add", "src"]);
+    sh(p, &["commit", "-q", "-m", "src"]);
+    dir_link(&outside, &p.join("src/linked"));
+
+    let wt = scratch.path().join("w");
+    let e = git_cow::add_from_checkout(p, &wt, "HEAD", &git_cow::Options::default()).unwrap_err();
+    assert!(git_cow::is_unsupported(&e), "{e}");
+    assert!(!wt.exists());
+    assert_eq!(worktrees(p), 1);
+    assert_eq!(
+        std::fs::read_to_string(outside.join("keep")).unwrap(),
+        "keep\n"
+    );
 }
 
 // The probe finds out whether the volume clones by writing a file, which must be gone afterwards
